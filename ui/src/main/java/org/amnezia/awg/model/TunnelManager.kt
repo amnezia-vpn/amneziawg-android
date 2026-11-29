@@ -42,6 +42,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     private val tunnels = CompletableDeferred<ObservableSortedKeyedArrayList<String, ObservableTunnel>>()
     private val context: Context = get()
     private val tunnelMap: ObservableSortedKeyedArrayList<String, ObservableTunnel> = ObservableSortedKeyedArrayList(TunnelComparator)
+    private val pendingTunnelNames = HashSet<String>()
     private var haveLoaded = false
 
     private fun addToList(name: String, config: Config?, state: Tunnel.State): ObservableTunnel {
@@ -50,14 +51,46 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         return tunnel
     }
 
+    private fun isNameTaken(name: String): Boolean =
+        tunnelMap.containsKey(name) || pendingTunnelNames.contains(name)
+
+    private fun invalidNameMessage(): String = context.getString(
+        R.string.tunnel_error_invalid_name,
+        context.getString(R.string.tunnel_name_rules)
+    )
+
     suspend fun getTunnels(): ObservableSortedKeyedArrayList<String, ObservableTunnel> = tunnels.await()
 
     suspend fun create(name: String, config: Config?): ObservableTunnel = withContext(Dispatchers.Main.immediate) {
         if (Tunnel.isNameInvalid(name))
-            throw IllegalArgumentException(context.getString(R.string.tunnel_error_invalid_name))
-        if (tunnelMap.containsKey(name))
+            throw IllegalArgumentException(invalidNameMessage())
+        if (isNameTaken(name))
             throw IllegalArgumentException(context.getString(R.string.tunnel_error_already_exists, name))
-        addToList(name, withContext(Dispatchers.IO) { configStore.create(name, config!!) }, Tunnel.State.DOWN)
+        pendingTunnelNames.add(name)
+        try {
+            addToList(name, withContext(Dispatchers.IO) { configStore.create(name, config!!) }, Tunnel.State.DOWN)
+        } finally {
+            pendingTunnelNames.remove(name)
+        }
+    }
+
+    /**
+     * Create a tunnel with a unique name. An empty [name] means the imported filename had no
+     * usable characters, so [Tunnel.NAME_FALLBACK] is used with a numeric suffix.
+     */
+    suspend fun createUnique(name: String, config: Config?): ObservableTunnel = withContext(Dispatchers.Main.immediate) {
+        val fallback = name.isEmpty()
+        val base = if (fallback) Tunnel.NAME_FALLBACK else name
+        if (Tunnel.isNameInvalid(base))
+            throw IllegalArgumentException(invalidNameMessage())
+        var counter = 1
+        var candidate = if (fallback) Tunnel.withSuffix(base, counter.toString()) else base
+        while (isNameTaken(candidate)) {
+            if (++counter > MAX_UNIQUE_NAME_ATTEMPTS)
+                throw IllegalArgumentException(context.getString(R.string.tunnel_error_already_exists, base))
+            candidate = Tunnel.withSuffix(base, counter.toString())
+        }
+        create(candidate, config)
     }
 
     suspend fun delete(tunnel: ObservableTunnel) = withContext(Dispatchers.Main.immediate) {
@@ -191,37 +224,42 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
 
     suspend fun setTunnelName(tunnel: ObservableTunnel, name: String): String = withContext(Dispatchers.Main.immediate) {
         if (Tunnel.isNameInvalid(name))
-            throw IllegalArgumentException(context.getString(R.string.tunnel_error_invalid_name))
-        if (tunnelMap.containsKey(name)) {
+            throw IllegalArgumentException(invalidNameMessage())
+        if (isNameTaken(name)) {
             throw IllegalArgumentException(context.getString(R.string.tunnel_error_already_exists, name))
         }
-        val originalState = tunnel.state
-        val wasLastUsed = tunnel == lastUsedTunnel
-        // Make sure nothing touches the tunnel.
-        if (wasLastUsed)
-            lastUsedTunnel = null
-        tunnelMap.remove(tunnel)
-        var throwable: Throwable? = null
-        var newName: String? = null
+        pendingTunnelNames.add(name)
         try {
-            if (originalState == Tunnel.State.UP)
-                withContext(Dispatchers.IO) { getBackend().setState(tunnel, Tunnel.State.DOWN, null) }
-            withContext(Dispatchers.IO) { configStore.rename(tunnel.name, name) }
-            newName = tunnel.onNameChanged(name)
-            if (originalState == Tunnel.State.UP)
-                withContext(Dispatchers.IO) { getBackend().setState(tunnel, Tunnel.State.UP, tunnel.config) }
-        } catch (e: Throwable) {
-            throwable = e
-            // On failure, we don't know what state the tunnel might be in. Fix that.
-            getTunnelState(tunnel)
+            val originalState = tunnel.state
+            val wasLastUsed = tunnel == lastUsedTunnel
+            // Make sure nothing touches the tunnel.
+            if (wasLastUsed)
+                lastUsedTunnel = null
+            tunnelMap.remove(tunnel)
+            var throwable: Throwable? = null
+            var newName: String? = null
+            try {
+                if (originalState == Tunnel.State.UP)
+                    withContext(Dispatchers.IO) { getBackend().setState(tunnel, Tunnel.State.DOWN, null) }
+                withContext(Dispatchers.IO) { configStore.rename(tunnel.name, name) }
+                newName = tunnel.onNameChanged(name)
+                if (originalState == Tunnel.State.UP)
+                    withContext(Dispatchers.IO) { getBackend().setState(tunnel, Tunnel.State.UP, tunnel.config) }
+            } catch (e: Throwable) {
+                throwable = e
+                // On failure, we don't know what state the tunnel might be in. Fix that.
+                getTunnelState(tunnel)
+            }
+            // Add the tunnel back to the manager, under whatever name it thinks it has.
+            tunnelMap.add(tunnel)
+            if (wasLastUsed)
+                lastUsedTunnel = tunnel
+            if (throwable != null)
+                throw throwable
+            newName!!
+        } finally {
+            pendingTunnelNames.remove(name)
         }
-        // Add the tunnel back to the manager, under whatever name it thinks it has.
-        tunnelMap.add(tunnel)
-        if (wasLastUsed)
-            lastUsedTunnel = tunnel
-        if (throwable != null)
-            throw throwable
-        newName!!
     }
 
     suspend fun setTunnelState(tunnel: ObservableTunnel, state: Tunnel.State): Tunnel.State = withContext(Dispatchers.Main.immediate) {
@@ -281,5 +319,6 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
 
     companion object {
         private const val TAG = "AmneziaWG/TunnelManager"
+        private const val MAX_UNIQUE_NAME_ATTEMPTS = 1000
     }
 }

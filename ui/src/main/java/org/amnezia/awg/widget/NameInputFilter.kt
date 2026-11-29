@@ -40,7 +40,7 @@ class NameInputFilter : InputFilter {
     }
 
     companion object {
-        private fun isAllowed(c: Char) = Character.isLetterOrDigit(c) || "_=+.-".indexOf(c) >= 0
+        private fun isAllowed(c: Char) = Tunnel.isNameCharacterValid(c)
 
         @JvmStatic
         fun newInstance() = NameInputFilter()

@@ -206,7 +206,8 @@
     <string name="tunnel_create_error">トンネルを作成できません: %s</string>
     <string name="tunnel_create_success">トンネル \"%s\" を作成しました</string>
     <string name="tunnel_error_already_exists">トンネル “%s” はすでに存在します</string>
-    <string name="tunnel_error_invalid_name">不正な名前</string>
+    <string name="tunnel_error_invalid_name">無効な名前（%1$s）</string>
+    <string name="tunnel_name_rules">1〜15文字：英字、数字、_ = + . -</string>
     <string name="tunnel_list_placeholder">下のボタンを使用してトンネルを追加</string>
     <string name="tunnel_name">トンネル名</string>
     <string name="tunnel_on_error">トンネルを有効にできません (wgTurnOn が %d を返却)</string>

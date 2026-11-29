@@ -230,7 +230,8 @@
     <string name="tunnel_create_error">Tunelul nu poate fi creat: %s</string>
     <string name="tunnel_create_success">Tunelul „%s” a fost creat</string>
     <string name="tunnel_error_already_exists">Tunelul „%s” există deja</string>
-    <string name="tunnel_error_invalid_name">Nume invalid</string>
+    <string name="tunnel_error_invalid_name">Nume invalid (%1$s)</string>
+    <string name="tunnel_name_rules">1-15 caractere: litere, cifre și _ = + . -</string>
     <string name="tunnel_name">Numele tunelului</string>
     <string name="tunnel_on_error">Tunelul nu poate fi pornit (wgTurnOn a returnat %d)</string>
     <string name="tunnel_dns_failure">Nu se poate rezolva numele gazdei DNS: „%s”</string>

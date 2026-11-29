@@ -12,6 +12,7 @@ import android.util.Log
 import androidx.fragment.app.FragmentManager
 import org.amnezia.awg.Application
 import org.amnezia.awg.R
+import org.amnezia.awg.backend.Tunnel
 import org.amnezia.awg.fragment.ConfigNamingDialogFragment
 import org.amnezia.awg.model.ObservableTunnel
 import org.amnezia.awg.config.Config
@@ -50,7 +51,7 @@ object TunnelImporter {
             }
             val isZip = name.lowercase().endsWith(".zip")
             if (name.lowercase().endsWith(".conf")) {
-                name = name.substring(0, name.length - ".conf".length)
+                name = Tunnel.sanitizeName(name.substring(0, name.length - ".conf".length))
             } else {
                 require(isZip) { context.getString(R.string.bad_extension_error) }
             }
@@ -70,7 +71,7 @@ object TunnelImporter {
                             name = name.substring(name.lastIndexOf('/') + 1)
                         }
                         if (name.lowercase().endsWith(".conf")) {
-                            name = name.substring(0, name.length - ".conf".length)
+                            name = Tunnel.sanitizeName(name.substring(0, name.length - ".conf".length))
                         } else {
                             continue
                         }
@@ -81,12 +82,12 @@ object TunnelImporter {
                             null
                         }?.let {
                             val nameCopy = name
-                            futureTunnels.add(async(SupervisorJob()) { Application.getTunnelManager().create(nameCopy, it) })
+                            futureTunnels.add(async(SupervisorJob()) { Application.getTunnelManager().createUnique(nameCopy, it) })
                         }
                     }
                 }
             } else {
-                futureTunnels.add(async(SupervisorJob()) { Application.getTunnelManager().create(name, Config.parse(contentResolver.openInputStream(uri)!!)) })
+                futureTunnels.add(async(SupervisorJob()) { Application.getTunnelManager().createUnique(name, Config.parse(contentResolver.openInputStream(uri)!!)) })
             }
 
             if (futureTunnels.isEmpty()) {

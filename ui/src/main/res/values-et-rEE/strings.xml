@@ -216,7 +216,8 @@
     <string name="tunnel_create_error">Tunneli loomine ebaõnnestus: %s</string>
     <string name="tunnel_create_success">Tunnel \"%s\" lisatud</string>
     <string name="tunnel_error_already_exists">Tunnel \"%s\" on juba olemas</string>
-    <string name="tunnel_error_invalid_name">Sobimatu nimi</string>
+    <string name="tunnel_error_invalid_name">Sobimatu nimi (%1$s)</string>
+    <string name="tunnel_name_rules">1-15 tähemärki: tähed, numbrid ja _ = + . -</string>
     <string name="tunnel_list_placeholder">Lisa tunnel alloleva nupu abil</string>
     <string name="tunnel_name">Tunneli nimi</string>
     <string name="tunnel_on_error">Tunneli sisselülitamine ebaõnnestus (wgTurnOn tagastas %d)</string>
