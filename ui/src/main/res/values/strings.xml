@@ -245,7 +245,8 @@
     <string name="tunnel_create_error">Unable to create tunnel: %s</string>
     <string name="tunnel_create_success">Successfully created tunnel “%s”</string>
     <string name="tunnel_error_already_exists">Tunnel “%s” already exists</string>
-    <string name="tunnel_error_invalid_name">Invalid name</string>
+    <string name="tunnel_error_invalid_name">Invalid name (%1$s)</string>
+    <string name="tunnel_name_rules">1-15 characters: letters, digits, and _ = + . -</string>
     <string name="tunnel_list_placeholder">Add a tunnel using the button below</string>
     <string name="tunnel_name">Tunnel Name</string>
     <string name="tunnel_on_error">Unable to turn tunnel on (wgTurnOn returned %d)</string>

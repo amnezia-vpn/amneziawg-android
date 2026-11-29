@@ -54,11 +54,16 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
     private fun isNameTaken(name: String): Boolean =
         tunnelMap.containsKey(name) || pendingTunnelNames.contains(name)
 
+    private fun invalidNameMessage(): String = context.getString(
+        R.string.tunnel_error_invalid_name,
+        context.getString(R.string.tunnel_name_rules)
+    )
+
     suspend fun getTunnels(): ObservableSortedKeyedArrayList<String, ObservableTunnel> = tunnels.await()
 
     suspend fun create(name: String, config: Config?): ObservableTunnel = withContext(Dispatchers.Main.immediate) {
         if (Tunnel.isNameInvalid(name))
-            throw IllegalArgumentException(context.getString(R.string.tunnel_error_invalid_name))
+            throw IllegalArgumentException(invalidNameMessage())
         if (isNameTaken(name))
             throw IllegalArgumentException(context.getString(R.string.tunnel_error_already_exists, name))
         pendingTunnelNames.add(name)
@@ -77,7 +82,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
         val fallback = name.isEmpty()
         val base = if (fallback) Tunnel.NAME_FALLBACK else name
         if (Tunnel.isNameInvalid(base))
-            throw IllegalArgumentException(context.getString(R.string.tunnel_error_invalid_name))
+            throw IllegalArgumentException(invalidNameMessage())
         var counter = 1
         var candidate = if (fallback) Tunnel.withSuffix(base, counter.toString()) else base
         while (isNameTaken(candidate)) {
@@ -219,7 +224,7 @@ class TunnelManager(private val configStore: ConfigStore) : BaseObservable() {
 
     suspend fun setTunnelName(tunnel: ObservableTunnel, name: String): String = withContext(Dispatchers.Main.immediate) {
         if (Tunnel.isNameInvalid(name))
-            throw IllegalArgumentException(context.getString(R.string.tunnel_error_invalid_name))
+            throw IllegalArgumentException(invalidNameMessage())
         if (isNameTaken(name)) {
             throw IllegalArgumentException(context.getString(R.string.tunnel_error_already_exists, name))
         }

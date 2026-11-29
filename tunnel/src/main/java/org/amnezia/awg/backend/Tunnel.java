@@ -19,12 +19,18 @@ public interface Tunnel {
     int NAME_SUFFIX_MAX_LENGTH = 5;
     int NAME_BASE_MAX_LENGTH = NAME_MAX_LENGTH - NAME_SUFFIX_MAX_LENGTH;
     String NAME_FALLBACK = "tunnel";
-    String NAME_VALID_CHARACTERS = "a-zA-Z0-9_=+.-";
+    String NAME_SPECIAL_CHARACTERS = "_=+.-";
+    String NAME_VALID_CHARACTERS = "a-zA-Z0-9" + NAME_SPECIAL_CHARACTERS;
     Pattern NAME_PATTERN = Pattern.compile("[" + NAME_VALID_CHARACTERS + "]{1," + NAME_MAX_LENGTH + "}");
     Pattern INVALID_NAME_CHARS_PATTERN = Pattern.compile("[^" + NAME_VALID_CHARACTERS + "]+");
 
     static boolean isNameInvalid(final CharSequence name) {
         return !NAME_PATTERN.matcher(name).matches();
+    }
+
+    static boolean isNameCharacterValid(final char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+                || NAME_SPECIAL_CHARACTERS.indexOf(c) >= 0;
     }
 
     /**
