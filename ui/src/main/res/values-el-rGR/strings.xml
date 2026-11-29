@@ -117,7 +117,8 @@
     <string name="transfer_mibibytes">%.2f MiB</string>
     <string name="transfer_rx_tx">rx: %1$s, tx: %2$s</string>
     <string name="transfer_tibibytes">%.2f TiB</string>
-    <string name="tunnel_error_invalid_name">Μη έγκυρο όνομα</string>
+    <string name="tunnel_error_invalid_name">Μη έγκυρο όνομα (%1$s)</string>
+    <string name="tunnel_name_rules">1-15 χαρακτήρες: γράμματα, ψηφία και _ = + . -</string>
     <string name="unknown_error">Άγνωστο σφάλμα</string>
     <string name="version_summary_unknown">Άγνωστη έκδοση %s</string>
     <string name="version_title">AmneziaWG για Android v%s</string>

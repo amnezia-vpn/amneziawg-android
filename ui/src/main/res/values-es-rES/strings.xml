@@ -215,7 +215,8 @@
     <string name="tunnel_create_error">No se puede crear el dispositivo túnel: %s</string>
     <string name="tunnel_create_success">Túnel creado con éxito “%s”</string>
     <string name="tunnel_error_already_exists">Túnel “%s” ya existe</string>
-    <string name="tunnel_error_invalid_name">Nombre inválido</string>
+    <string name="tunnel_error_invalid_name">Nombre no válido (%1$s)</string>
+    <string name="tunnel_name_rules">1-15 caracteres: letras, dígitos y _ = + . -</string>
     <string name="tunnel_list_placeholder">Añadir un túnel usando el botón azul de abajo</string>
     <string name="tunnel_name">Nombre del túnel</string>
     <string name="tunnel_on_error">No se puede activar el túnel (wgTurnOn devolvió %d)</string>

@@ -87,4 +87,6 @@
     <string name="version_summary_unknown">Tuntematon %s versio</string>
     <string name="biometric_auth_error">Varmennusvirhe</string>
     <string name="biometric_auth_error_reason">Varmennusvirhe: %s</string>
+    <string name="tunnel_error_invalid_name">Virheellinen nimi (%1$s)</string>
+    <string name="tunnel_name_rules">1-15 merkkiä: kirjaimet, numerot ja _ = + . -</string>
 </resources>
