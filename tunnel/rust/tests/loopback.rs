@@ -199,6 +199,74 @@ fn two_devices_talk() {
     drop(dev_b);
 }
 
+/// Keepalives are `RejectAfterMessages`-free empty transport packets: the
+/// receiver must treat them as a valid tail (endpoint refresh + timers), not as
+/// a decryption failure, and must not write anything to the tun.
+#[test]
+fn keepalive_refreshes_endpoint_and_timers() {
+    let a_priv = curve25519::clamp([33u8; 32]);
+    let b_priv = curve25519::clamp([44u8; 32]);
+    let a_pub = curve25519::public_key(a_priv);
+    let b_pub = curve25519::public_key(b_priv);
+
+    let tun_a = tun_pair().expect("tun pair A");
+    let tun_b = tun_pair().expect("tun pair B");
+    let dev_a = DeviceHandle::new(tun_a.device_fd, "tunA", &awg_settings(a_priv, 0, b_pub, "127.0.0.1:9")).unwrap();
+    let dev_b = DeviceHandle::new(tun_b.device_fd, "tunB", &awg_settings(b_priv, 0, a_pub, "127.0.0.1:9")).unwrap();
+    let port_a = dev_a.device.listen_port();
+    let port_b = dev_b.device.listen_port();
+    dev_a.device.set_peer_endpoint(&NoisePublicKey(b_pub), format!("127.0.0.1:{port_b}").parse().unwrap()).unwrap();
+    dev_b.device.set_peer_endpoint(&NoisePublicKey(a_pub), format!("127.0.0.1:{port_a}").parse().unwrap()).unwrap();
+
+    let peer_a = dev_a.device.lookup_peer(&NoisePublicKey(b_pub)).expect("peer B on A");
+    let peer_b = dev_b.device.lookup_peer(&NoisePublicKey(a_pub)).expect("peer A on B");
+
+    // Bring the session up with one data packet.
+    let pkt = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], b"kick");
+    write_tun(&tun_a, &pkt);
+    let mut buf = vec![0u8; 2048];
+    assert!(wait_read(&tun_b, &mut buf, Duration::from_secs(5)) > 0, "kick packet not delivered");
+    assert!(wait_for(
+        || peer_b.keypairs.lock().unwrap().current().is_some(),
+        Duration::from_secs(5)
+    ));
+
+    let rx_before = peer_b.rx_bytes.load(std::sync::atomic::Ordering::Relaxed);
+    let hs_before = peer_b.last_handshake_nano.load(std::sync::atomic::Ordering::Relaxed);
+
+    // A real keepalive: empty plaintext, sealed under the live session.
+    awg_tunnel::send::send_keepalive(&peer_a);
+
+    let got = wait_for(
+        || peer_b.rx_bytes.load(std::sync::atomic::Ordering::Relaxed) > rx_before,
+        Duration::from_secs(5),
+    );
+    assert!(got, "keepalive did not reach B (empty packets must not be dropped)");
+    // Keepalives carry no data, so B must not write to its tun and must not
+    // count them as a completed handshake.
+    assert_eq!(wait_read(&tun_b, &mut buf, Duration::from_millis(300)), 0, "keepalive leaked into the tun");
+    assert_eq!(
+        peer_b.last_handshake_nano.load(std::sync::atomic::Ordering::Relaxed),
+        hs_before,
+        "keepalive must not be treated as a handshake"
+    );
+
+    // S4 shift: changing the transport padding mid-session keeps the tunnel
+    // usable (RoutineEncryption re-offsets the header inside the buffer).
+    // `s4` is a device-level key, so it must precede any `public_key` section.
+    dev_a.device.ipc_set("s4=11").unwrap();
+    dev_b.device.ipc_set("s4=11").unwrap();
+
+    let pkt2 = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], b"after s4 change");
+    write_tun(&tun_a, &pkt2);
+    let n = wait_read(&tun_b, &mut buf, Duration::from_secs(5));
+    assert_eq!(n, pkt2.len(), "packet lost after S4 change");
+    assert_eq!(&buf[..n], &pkt2[..], "packet corrupted after S4 change");
+
+    drop(dev_a);
+    drop(dev_b);
+}
+
 fn write_tun(tun: &TunPair, packet: &[u8]) {
     // `tun.kernel` is the peer end of the socketpair; writing to it feeds the
     // device reader.

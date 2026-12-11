@@ -69,10 +69,7 @@ pub fn random_padding_addition(device: &Device, peer: &Peer, packet_size: usize)
 /// `(peer *Peer) SendKeepalive()`
 pub fn send_keepalive(peer: &Arc<Peer>) {
     let device = peer.device();
-    // A keepalive has no plaintext, so unlike a data packet it is thrown away
-    // when no session exists yet instead of triggering a handshake.
-    let has_keypair = peer.keypairs.lock().unwrap().current().is_some();
-    if peer.staged.len() == 0 && peer.is_running.load(Ordering::Relaxed) && has_keypair {
+    if peer.staged.len() == 0 && peer.is_running.load(Ordering::Relaxed) {
         let elem = device.new_outbound_element();
         elem.lock().unwrap().is_keepalive = true;
         let container = device.get_outbound_elements_container();
@@ -238,6 +235,28 @@ pub fn encrypt_container(device: &Arc<Device>, container: &QueueOutboundElements
     let elems = container.lock().unwrap().elems.clone();
     for elem in elems.iter() {
         let mut e = elem.lock().unwrap();
+        // `if p := device.paddings.transport.Load(); p != elem.padding` — the
+        // header offset moved because S4 changed while the packet was staged.
+        // Only elements whose payload still lives in their pool buffer can be
+        // re-offset; ours always do (see `read_from_tun`).
+        let new_padding = device.paddings_transport.load(Ordering::Relaxed);
+        if new_padding != e.padding {
+            let payload = e.packet.take().unwrap_or_default();
+            let old_offset = e.padding as usize + MESSAGE_TRANSPORT_HEADER_SIZE;
+            let new_offset = new_padding as usize + MESSAGE_TRANSPORT_HEADER_SIZE;
+            match e.buffer.as_mut() {
+                Some(buffer) if new_offset + payload.len() <= buffer.len() => {
+                    buffer[new_offset..new_offset + payload.len()].copy_from_slice(&payload);
+                    e.padding = new_padding;
+                    let _ = old_offset;
+                }
+                _ => {
+                    // `elem.packet = nil`: the payload does not fit any more.
+                    e.packet = None;
+                    continue;
+                }
+            }
+        }
         if let Err(err) = encrypt_element(device, &mut e) {
             device.log_verbosef(&format!("{} - Encryption failed: {err}", e.peer.as_ref().map(|p| p.name()).unwrap_or_default()));
             e.packet = None;
@@ -257,10 +276,10 @@ pub fn encrypt_element(device: &Arc<Device>, elem: &mut QueueOutboundElement) ->
         Some(k) => k.clone(),
         None => return Err("no keypair".into()),
     };
-    let mut packet = match elem.packet.take() {
-        Some(p) => p,
-        None => return Err("packet already consumed".into()),
-    };
+    // `elem.packet == nil` is how a keepalive is represented: an empty
+    // transport payload sealed under the session (`SendKeepalive` only sets
+    // `isKeepalive`, it never fills `packet`).
+    let mut packet = elem.packet.take().unwrap_or_default();
 
     // shift packet offset in case of S4 changes
     let new_padding = device.paddings_transport.load(Ordering::Relaxed);
@@ -373,12 +392,16 @@ pub fn routine_sequential_sender(peer: Arc<Peer>) {
 }
 
 /// `(device *Device) RoutineReadFromTUN()` — one read of the TUN queue.
+///
+/// Like Go, the element keeps the pool buffer and `elem.packet` is a *slice* of
+/// it starting at the transport offset, so `RoutineEncryption` can write the
+/// header in front of the payload without copying.
 pub fn read_from_tun(device: &Arc<Device>, data: &[u8]) {
-    let padding = device.paddings_transport.load(Ordering::Relaxed);
-    let offset = MESSAGE_TRANSPORT_HEADER_SIZE + padding as usize;
     if data.is_empty() {
         return;
     }
+    let padding = device.paddings_transport.load(Ordering::Relaxed);
+    let offset = MESSAGE_TRANSPORT_HEADER_SIZE + padding as usize;
     let peer = match packet_destination(data) {
         Some(dst) => match device.allowedips.read().unwrap().lookup(dst) {
             Some(id) => device.peer_by_id(id),
@@ -396,9 +419,20 @@ pub fn read_from_tun(device: &Arc<Device>, data: &[u8]) {
     let elem = device.new_outbound_element();
     {
         let mut e = elem.lock().unwrap();
-        e.packet = Some(data.to_vec());
         e.padding = padding;
         e.peer = None;
+        // `elem.buffer[offset : offset+sizes[i]]`
+        let mut buffer = e.buffer.take().unwrap_or_else(crate::queue::new_message_buffer);
+        let end = offset + data.len();
+        if end > buffer.len() {
+            // Payload larger than a message buffer: keep it heap allocated.
+            e.buffer = None;
+            e.packet = Some(data.to_vec());
+        } else {
+            buffer[offset..end].copy_from_slice(data);
+            e.packet = Some(buffer[offset..end].to_vec());
+            e.buffer = Some(buffer);
+        }
     }
     let container = device.get_outbound_elements_container();
     container.lock().unwrap().elems.push(elem);
@@ -408,7 +442,6 @@ pub fn read_from_tun(device: &Arc<Device>, data: &[u8]) {
     } else {
         device.put_outbound_elements_container(container);
     }
-    let _ = offset;
 }
 
 /// `(peer *Peer) StagePackets(elems)`
@@ -462,7 +495,7 @@ pub fn send_staged_packets(peer: &Arc<Peer>) {
             Some(c) => c,
             None => return,
         };
-        if !assign_nonces(peer, &container) {
+        if assign_nonces(peer, &container).is_none() {
             device.put_outbound_elements_container(container);
             return;
         }
@@ -484,40 +517,39 @@ pub fn send_staged_packets(peer: &Arc<Peer>) {
     }
 }
 
-/// Nonce assignment for one staged container (`send.go`, `SendStagedPackets`
-/// loop body). Runs before the batch is staged so `SendStagedPackets` can pick
-/// the oldest container, including one left over by a keepalive.
-pub fn assign_nonces(peer: &Arc<Peer>, container: &QueueOutboundElementsContainer) -> bool {
-    let keypair = match peer.keypairs.lock().unwrap().current() {
-        Some(k) => k,
-        None => return false,
-    };
-    // Containers that already went through this function (keepalive) keep their
-    // nonce; `staged` is drained exactly once per container.
-    if container.lock().unwrap().elems.iter().all(|e| e.lock().unwrap().keypair.is_some()) {
-        return true;
-    }
-    let mut keep_going = true;
-    {
-        let mut c = container.lock().unwrap();
-        let mut keep = Vec::with_capacity(c.elems.len());
-        for elem in c.elems.drain(..) {
-            let mut e = elem.lock().unwrap();
-            e.peer = Some(peer.clone());
-            let nonce = keypair.send_nonce.fetch_add(1, Ordering::Relaxed);
-            e.nonce = nonce;
-            if nonce >= crate::constants::REJECT_AFTER_MESSAGES {
-                keypair.send_nonce.store(crate::constants::REJECT_AFTER_MESSAGES, Ordering::Relaxed);
-                keep_going = false;
-                continue;
-            }
-            e.keypair = Some(keypair.clone());
+/// Nonce assignment for one container in `SendStagedPackets`.
+///
+/// Returns `None` when the peer has no current keypair (the caller drops the
+/// batch). Elements that run past `RejectAfterMessages` are recycled and left
+/// out of the batch, exactly like the out-of-order container in send.go; the
+/// clamped send-nonce then makes the next iteration start a handshake.
+fn assign_nonces(
+    peer: &Arc<Peer>,
+    container: &QueueOutboundElementsContainer,
+) -> Option<QueueOutboundElementsContainer> {
+    let device = peer.device();
+    let keypair = peer.keypairs.lock().unwrap().current()?;
+    let elems = container.lock().unwrap().elems.clone();
+    let mut keep = Vec::with_capacity(elems.len());
+    for elem in elems {
+        let mut e = elem.lock().unwrap();
+        e.peer = Some(peer.clone());
+        let nonce = keypair.send_nonce.fetch_add(1, Ordering::Relaxed);
+        e.nonce = nonce;
+        if nonce >= crate::constants::REJECT_AFTER_MESSAGES {
+            // `keypair.sendNonce.Store(RejectAfterMessages)`: clamp so the value
+            // can never wrap back into the valid range.
+            keypair.send_nonce.store(crate::constants::REJECT_AFTER_MESSAGES, Ordering::Relaxed);
             drop(e);
-            keep.push(elem);
+            device.put_outbound_element(elem);
+            continue;
         }
-        c.elems = keep;
+        e.keypair = Some(keypair.clone());
+        drop(e);
+        keep.push(elem);
     }
-    keep_going
+    container.lock().unwrap().elems = keep;
+    Some(container.clone())
 }
 
 /// `(peer *Peer) FlushStagedPackets()`

@@ -267,9 +267,12 @@ pub fn sequential_receive_batch(device: &Arc<Device>, peer: &Arc<Peer>, containe
         let elems = container.lock().unwrap().elems.clone();
         for (i, elem) in elems.iter().enumerate() {
             let e = elem.lock().unwrap();
+            // `elem.packet == nil` means decryption failed. An empty *non-nil*
+            // packet is a keepalive: it still validates the counter and updates
+            // the endpoint/timers, it just produces no TUN write.
             let packet = match e.packet.clone() {
-                Some(p) if !p.is_empty() => p,
-                _ => continue,
+                Some(p) => p,
+                None => continue,
             };
             let keypair = match e.keypair.clone() {
                 Some(k) => k,
@@ -297,7 +300,8 @@ pub fn sequential_receive_batch(device: &Arc<Device>, peer: &Arc<Peer>, containe
                 peer.udp_window.store(udp_window, Ordering::Relaxed);
             }
 
-            if packet[0] == 0 {
+            // `len(elem.packet) == 0 || elem.packet[0] == 0`
+            if packet.is_empty() || packet[0] == 0 {
                 device.log_verbosef(&format!("{} - Receiving keepalive packet", peer.name()));
                 continue;
             }

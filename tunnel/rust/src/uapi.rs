@@ -16,6 +16,8 @@ pub struct PeerConfig {
     pub endpoint: Option<SocketAddr>,
     pub persistent_keepalive_interval: UintRange,
     pub allowed_ips: Vec<(IpPrefix, bool)>,
+    /// `ipcSetPeer.pkaOn` — PKA went from off to on in this request.
+    pub pka_on: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -344,8 +346,12 @@ pub fn parse_set(input: &str) -> Result<SetConfig, String> {
                 )
             }
             "persistent_keepalive_interval" => {
-                peer.persistent_keepalive_interval =
-                    UintRange::parse(value).map_err(|e| format!("failed to set persistent keepalive interval: {e}"))?
+                let rang = UintRange::parse(value)
+                    .map_err(|e| format!("failed to set persistent keepalive interval: {e}"))?;
+                // `peer.pkaOn = old.IsZero() && !rang.IsZero()` — only turning PKA
+                // on sends the immediate keepalive.
+                let old = core::mem::replace(&mut peer.persistent_keepalive_interval, rang);
+                peer.pka_on = old.is_zero() && !rang.is_zero();
             }
             "replace_allowed_ips" => {
                 peer.allowed_ips.clear();

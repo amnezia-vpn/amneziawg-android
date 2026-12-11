@@ -1164,6 +1164,7 @@ impl Device {
 
     fn upsert_peer(&self, cfg: uapi::PeerConfig) -> Result<(), String> {
         let pk = Npk(cfg.public_key);
+        let created = self.lookup_peer(&pk).is_none();
         let peer = match self.lookup_peer(&pk) {
             Some(p) => p,
             None => self.new_peer(pk)?,
@@ -1190,9 +1191,20 @@ impl Device {
                 }
             }
         }
-        // Peers created while the device is up must start immediately.
+        // `handlePostConfig`: peers created while the device is up start
+        // immediately, and turning PKA on sends one keepalive right away.
+        if created {
+            let mut ep = peer.endpoint.lock().unwrap();
+            ep.disable_roaming = self.broken_roaming.load(Ordering::Relaxed) && ep.val.is_some();
+        }
         if self.is_up() {
             peer.start();
+            if cfg.pka_on {
+                // Go calls this synchronously from `handlePostConfig`, while the
+                // ipc mutex is held; the encryption workers are already running.
+                crate::send::send_keepalive(&peer);
+            }
+            crate::send::send_staged_packets(&peer);
         }
         Ok(())
     }
