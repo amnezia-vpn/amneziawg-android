@@ -10,6 +10,11 @@
 //! * [`jni`] — the Android entry points (same symbols as the old Go library).
 
 pub mod noise_helpers;
+pub mod noise_proto;
+pub mod cookie;
+pub mod keypair;
+pub mod queue;
+pub mod constants;
 pub mod types;
 pub mod allowedips;
 pub mod bind;
