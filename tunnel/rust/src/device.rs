@@ -258,6 +258,10 @@ pub struct Device {
 
     pub pool: Pools,
 
+    /// Tracks the encryption/decryption/handshake workers so `Close` can wait
+    /// for them to drain their queues (`device.queue.*.wg` in device.go).
+    pub workers: crate::queue::WaitGroup,
+
     pub queue: Queues,
 
     pub tun: Arc<TunDevice>,
@@ -411,6 +415,7 @@ impl Device {
                 inbound_elements: WaitPool::new(PREALLOCATED_BUFFERS_PER_POOL as u32, InboundElement::default),
                 outbound_elements: WaitPool::new(PREALLOCATED_BUFFERS_PER_POOL as u32, QueueOutboundElement::default),
             },
+            workers: crate::queue::WaitGroup::new(),
             queue: Queues {
                 encryption: OutboundQueue { c: Channel::new(QUEUE_OUTBOUND_SIZE), wg: crate::queue::WaitGroup::new() },
                 decryption: InboundQueue { c: Channel::new(QUEUE_INBOUND_SIZE), wg: crate::queue::WaitGroup::new() },
@@ -453,6 +458,7 @@ impl Device {
         // start workers (`NewDevice`): NumCPU encryption/decryption/handshake
         // workers, the TUN reader and the TUN event reader.
         let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        device.workers.add(cpus * 3);
         for i in 0..cpus {
             let dev = device.clone();
             spawn_named(&format!("awg-enc{}", i + 1), move || crate::send::routine_encryption(dev));
@@ -786,29 +792,29 @@ impl Device {
     }
 
     /// `ratelimiter.Ratelimiter.Allow` — 20 packets/s with a burst of 5.
+    /// `(rate *Ratelimiter) Allow(ip)` — a token bucket that gains one second's
+    /// worth of allowance per second, capped at 5 packets' worth. A brand new
+    /// entry is created with `maxTokens - packetCost` and is always allowed.
     pub fn rate_allow(&self, ip: IpAddr) -> bool {
-        const COST_NS: i64 = 50_000_000;
-        const MAX_TOKENS: i64 = COST_NS * 5;
+        // `packetsPerSecond = 20`, `packetsBurstable = 5`
+        const PACKET_COST: i64 = 1_000_000_000 / 20;
+        const MAX_TOKENS: i64 = PACKET_COST * 5;
         let now = Instant::now();
         let mut table = self.rate.lock().unwrap();
-        if table.len() > 1024 {
-            let stale: Vec<IpAddr> = table
-                .iter()
-                .filter(|(_, (t, _))| now.duration_since(*t) > Duration::from_secs(10))
-                .map(|(k, _)| *k)
-                .collect();
-            for k in stale {
-                table.remove(&k);
+        let entry = match table.get_mut(&ip) {
+            Some(entry) => entry,
+            None => {
+                table.insert(ip, (now, MAX_TOKENS - PACKET_COST));
+                return true;
             }
-        }
-        let entry = table.entry(ip).or_insert((now, MAX_TOKENS - COST_NS));
+        };
         entry.1 += now.duration_since(entry.0).as_nanos() as i64;
         entry.0 = now;
         if entry.1 > MAX_TOKENS {
             entry.1 = MAX_TOKENS;
         }
-        if entry.1 > COST_NS {
-            entry.1 -= COST_NS;
+        if entry.1 > PACKET_COST {
+            entry.1 -= PACKET_COST;
             true
         } else {
             false
@@ -1024,10 +1030,13 @@ impl Device {
         let _ = self.down_locked();
         self.remove_all_peers();
 
-        // Unblock the workers and let them drain.
+        // Unblock the workers and wait for them to drain, like
+        // `device.queue.{encryption,decryption,handshake}.wg.Done()` followed by
+        // `device.state.stopping.Wait()` in device.go's Close().
         self.queue.encryption.c.close();
         self.queue.decryption.c.close();
         self.queue.handshake.c.close();
+        self.workers.wait();
         self.closed.store(true, Ordering::Relaxed);
         self.log_verbosef("Device closed");
     }

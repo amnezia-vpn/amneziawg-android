@@ -608,5 +608,6 @@ pub fn routine_encryption(device: Arc<Device>) {
             None => break,
         }
     }
+    device.workers.done();
     device.log_verbosef("Routine: encryption worker - stopped");
 }

@@ -500,6 +500,7 @@ pub fn routine_handshake(device: Arc<Device>) {
             device.put_message_buffer(buf);
         }
     }
+    device.workers.done();
     device.log_verbosef("Routine: handshake worker - stopped");
 }
 
@@ -512,6 +513,7 @@ pub fn routine_decryption(device: Arc<Device>) {
             None => break,
         }
     }
+    device.workers.done();
     device.log_verbosef("Routine: decryption worker - stopped");
 }
 
