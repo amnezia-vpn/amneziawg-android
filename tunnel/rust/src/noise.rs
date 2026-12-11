@@ -82,7 +82,7 @@ fn kdf2(key: &[u8; 32], input: &[u8]) -> ([u8; 32], [u8; 32]) {
     (t0, t1)
 }
 
-fn kdf3(key: &[u8; 32], input: &[u8]) -> ([u8; 32], [u8; 32], [u8; 32]) {
+pub fn kdf3(key: &[u8; 32], input: &[u8]) -> ([u8; 32], [u8; 32], [u8; 32]) {
     let prk = hmac_blake2s_key(key, &[input]);
     let t0 = hmac_blake2s_key(&prk, &[&[0x01]]);
     let t1 = hmac_blake2s_key(&prk, &[t0.as_slice(), &[0x02]]);

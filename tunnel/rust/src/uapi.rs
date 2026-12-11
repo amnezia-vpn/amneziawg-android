@@ -106,6 +106,19 @@ pub struct SetConfig {
     pub replace_peers: bool,
     pub obfuscation: PartialObfuscation,
     pub peers: Vec<PeerConfig>,
+    /// Post-quantum exchange material, see [`crate::pq`]. `pq_ek`/`pq_dk` are the
+    /// responder's ML-KEM-768 key pair and `pq_ct` is the initiator's
+    /// ciphertext; once both sides hold a secret the resulting hybrid value is
+    /// what the caller writes to `preshared_key`.
+    pub pq: PartialPq,
+}
+
+/// Values of the `pq_*` UAPI keys. Absent means "leave as configured".
+#[derive(Clone, Debug, Default)]
+pub struct PartialPq {
+    pub ek: Option<crate::mlkem::EncapsulationKey>,
+    pub dk: Option<crate::mlkem::DecapsulationKey>,
+    pub ct: Option<crate::mlkem::Ciphertext>,
 }
 
 /// Values that may be absent from a `set` operation (merging semantics).
@@ -334,6 +347,45 @@ pub fn parse_set(input: &str) -> Result<SetConfig, String> {
                 "disable_cookies" => {
                     cfg.obfuscation.disable_cookies = Some(parse_bool(value).map_err(|e| format!("failed to parse disable_cookies: {e}"))?)
                 }
+                "pq_ek" => {
+                    let v = hex_decode(value).map_err(|e| format!("failed to set pq_ek: {e}"))?;
+                    if v.len() != crate::mlkem::EK_SIZE {
+                        return Err(format!(
+                            "failed to set pq_ek: expected {} bytes, got {}",
+                            crate::mlkem::EK_SIZE,
+                            v.len()
+                        ));
+                    }
+                    let mut ek = [0u8; crate::mlkem::EK_SIZE];
+                    ek.copy_from_slice(&v);
+                    cfg.pq.ek = Some(ek);
+                }
+                "pq_dk" => {
+                    let v = hex_decode(value).map_err(|e| format!("failed to set pq_dk: {e}"))?;
+                    if v.len() != crate::mlkem::DK_SIZE {
+                        return Err(format!(
+                            "failed to set pq_dk: expected {} bytes, got {}",
+                            crate::mlkem::DK_SIZE,
+                            v.len()
+                        ));
+                    }
+                    let mut dk = [0u8; crate::mlkem::DK_SIZE];
+                    dk.copy_from_slice(&v);
+                    cfg.pq.dk = Some(dk);
+                }
+                "pq_ct" => {
+                    let v = hex_decode(value).map_err(|e| format!("failed to set pq_ct: {e}"))?;
+                    if v.len() != crate::mlkem::CT_SIZE {
+                        return Err(format!(
+                            "failed to set pq_ct: expected {} bytes, got {}",
+                            crate::mlkem::CT_SIZE,
+                            v.len()
+                        ));
+                    }
+                    let mut ct = [0u8; crate::mlkem::CT_SIZE];
+                    ct.copy_from_slice(&v);
+                    cfg.pq.ct = Some(ct);
+                }
                 other => return Err(format!("invalid UAPI device key: {other}")),
             }
             continue;
@@ -548,6 +600,39 @@ preshared_key=0f0e0d0c0b0a09080706050403020100f0e0d0c0b0a090807060504030201000\n
         assert_eq!(cfg.transport.mode(), crate::transport::TransportMode::Tcp);
         assert!(parse_set("transportmode=sctp\n").is_err());
         assert!(parse_set("udp_over_tcp=maybe\n").is_err());
+    }
+
+    #[test]
+    fn pq_keys_roundtrip_through_uapi() {
+        use crate::pq::PqState;
+
+        let mut responder = PqState::new();
+        let ek = responder.generate();
+        let dk = responder.dk.unwrap();
+        let mut initiator = PqState::new();
+        let ct = initiator.encapsulate(&ek);
+
+        let conf = format!(
+            "private_key=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\npq_ek={}\npq_dk={}\npq_ct={}\n",
+            hex_encode(&ek),
+            hex_encode(&dk),
+            hex_encode(&ct)
+        );
+        let cfg = parse_set(&conf).expect("pq keys must parse");
+        assert_eq!(cfg.pq.ek, Some(ek));
+        assert_eq!(cfg.pq.dk, Some(dk));
+        assert_eq!(cfg.pq.ct, Some(ct));
+    }
+
+    #[test]
+    fn pq_keys_of_wrong_length_are_rejected() {
+        // 32 bytes is a valid hex string but the wrong size for every pq key.
+        let short = "aa".repeat(32);
+        for key in ["pq_ek", "pq_dk", "pq_ct"] {
+            let conf = format!("private_key=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n{key}={short}\n");
+            let err = parse_set(&conf).expect_err("short key must be rejected");
+            assert!(err.contains(key), "error should name the key, got: {err}");
+        }
     }
 
     #[test]
