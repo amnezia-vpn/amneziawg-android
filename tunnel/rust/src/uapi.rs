@@ -433,6 +433,66 @@ protocol_version=1
         assert!(obf.header_protection_key.is_none());
     }
 
+    /// Exactly what `Config.toAwgUserspaceString()` emits for a 3.1 profile
+    /// (key order, `replace_peers=true`, `random_trailers=1`, an endpoint with
+    /// an IPv6 literal).  If the Java serializer changes, this test fires.
+    #[test]
+    fn parses_java_serialized_config() {
+        let java = "private_key=080b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b4b\n\
+listen_port=51820\n\
+jc=120\n\
+jmin=1\n\
+jmax=1200\n\
+s1=86\n\
+s2=574\n\
+s3=12\n\
+s4=27\n\
+h1=114514-1919810\n\
+h2=2000001-2500000\n\
+h3=3000000-3499999\n\
+h4=7000000-7999999\n\
+i1=<b 0x0123456789abcdef>\n\
+i2=<r 16>\n\
+i3=<rc 32><rd 8>\n\
+i4=<t>\n\
+i5=<b 0xdeadbeef><dz 2>\n\
+header_protection_key=0101010101010101010101010101010101010101010101010101010101010101\n\
+content_padding_addition=16\n\
+rekey_after_time=120\n\
+rekey_timeout=5\n\
+reject_after_time=180\n\
+keepalive_timeout=10\n\
+max_handshake_attempts=18\n\
+random_trailers=1\n\
+disable_cookies=0\n\
+replace_peers=true\n\
+public_key=8532d1c0cbc4e34d3f8a4d3c2c0a1f9caf0e3d2b1a09876543210fedcba98765\n\
+allowed_ip=0.0.0.0/0\n\
+allowed_ip=::/0\n\
+endpoint=[2001:db8::1]:51820\n\
+persistent_keepalive_interval=25\n\
+preshared_key=0f0e0d0c0b0a09080706050403020100f0e0d0c0b0a090807060504030201000\n";
+        let cfg = parse_request(&format!("set=1\n{java}")).unwrap();
+        assert_eq!(cfg.listen_port, Some(51820));
+        assert!(cfg.replace_peers);
+        assert_eq!(cfg.obfuscation.junk_count, Some(120));
+        assert_eq!(cfg.obfuscation.header_protection_key, Some([0x01; 32]));
+        assert_eq!(cfg.obfuscation.content_padding_addition, Some(UintRange::exact(16)));
+        assert_eq!(cfg.obfuscation.max_handshake_attempts, Some(UintRange::exact(18)));
+        assert_eq!(cfg.obfuscation.random_trailers, Some(true));
+        assert_eq!(cfg.peers.len(), 1);
+        let p = &cfg.peers[0];
+        assert_eq!(p.persistent_keepalive_interval.lo, 25);
+        let ep = p.endpoint.expect("v6 endpoint");
+        assert!(ep.is_ipv6(), "IPv6 literal endpoint must parse: {ep}");
+
+        let mut obf = Obfuscation::awg_default();
+        cfg.obfuscation.apply_to(&mut obf).unwrap();
+        assert_eq!(obf.s2, 574);
+        assert!(obf.header_protection_key.is_some());
+        assert!(obf.ipackets.iter().all(|c| c.is_some()), "all five CPS chains");
+    }
+
     #[test]
     fn rejects_garbage() {
         assert!(parse_request("get=1\n").is_err());
