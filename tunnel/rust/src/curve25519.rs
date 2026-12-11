@@ -32,14 +32,16 @@ impl Fe {
     }
 
     fn to_bytes(self) -> [u8; 32] {
-        let mut h = self.reduce();
-        // Final conditional subtraction of p = 2^255 - 19.
+        // 51-bit limb ref10 reduction (the same algorithm curve25519-donna and
+        // Go's org.golang `curve25519` use).  The previous version only handled
+        // values >= p, which made `sub(a, a)` come back as `2p`.
+        let mut h = self.carry();
         let mut q = (h.0[0] + 19) >> 51;
-        q = (h.0[0] + q) >> 51;
         q = (h.0[1] + q) >> 51;
         q = (h.0[2] + q) >> 51;
         q = (h.0[3] + q) >> 51;
         q = (h.0[4] + q) >> 51;
+
         h.0[0] += 19 * q;
         h.0[1] += h.0[0] >> 51;
         h.0[0] &= MASK51;
@@ -52,20 +54,22 @@ impl Fe {
         h.0[4] &= MASK51;
 
         let mut out = [0u8; 32];
-        let mut bits = 0u128;
+        let mut bits = 0u32;
         let mut acc = 0u128;
         let mut idx = 0;
         for limb in h.0.iter() {
             acc |= (*limb as u128) << bits;
             bits += 51;
-            while bits >= 8 {
+            while bits >= 8 && idx < 32 {
                 out[idx] = acc as u8;
                 idx += 1;
                 acc >>= 8;
                 bits -= 8;
             }
         }
-        out[31] = acc as u8;
+        if idx < 32 {
+            out[idx] = acc as u8;
+        }
         out
     }
 
@@ -97,6 +101,16 @@ impl Fe {
             r[i] = self.0[i] + two_p[i] - o.0[i];
         }
         Fe(r).carry()
+    }
+
+    /// Constant-time `== 0` (used to reject low-order points).
+    fn is_zero(self) -> bool {
+        let bytes = self.to_bytes();
+        let mut acc = 0u8;
+        for b in bytes {
+            acc |= b;
+        }
+        acc == 0
     }
 
     fn mul(self, o: Fe) -> Fe {
@@ -183,14 +197,10 @@ impl Fe {
             e
         };
         let mut result = Fe::one();
-        let mut started = false;
         for i in (0..255).rev() {
-            if started {
-                result = result.square();
-            }
+            result = result.square();
             if (exp[i / 8] >> (i % 8)) & 1 == 1 {
                 result = result.mul(self);
-                started = true;
             }
         }
         result
@@ -304,5 +314,33 @@ mod tests {
         let zero = [0u8; 32];
         let out = x25519(sk, zero);
         assert!(shared_secret(sk, zero).is_none() || out != [0u8; 32]);
+    }
+}
+
+#[cfg(test)]
+mod edge_tests {
+    use super::*;
+
+    /// Low-order points must collapse to all-zero output (`shared_secret` then
+    /// rejects them), exactly like Go's curve25519 helper does.
+    #[test]
+    fn zero_point_yields_zero() {
+        assert_eq!(x25519([7u8; 32], [0u8; 32]), [0u8; 32]);
+        // u = 1 is also a low-order point (order 4).
+        assert_eq!(x25519([7u8; 32], {
+            let mut u = [0u8; 32];
+            u[0] = 1;
+            u
+        }), [0u8; 32]);
+    }
+
+    /// `sub(a, a)` must serialise as 0, not as `2p` (regression: the old
+    /// `to_bytes` skipped the final conditional subtraction).
+    #[test]
+    fn subtraction_wraps_correctly() {
+        let one = Fe::one();
+        assert_eq!(one.sub(one).to_bytes(), [0u8; 32]);
+        let two = one.add(one);
+        assert_eq!(two.sub(two).to_bytes(), [0u8; 32]);
     }
 }

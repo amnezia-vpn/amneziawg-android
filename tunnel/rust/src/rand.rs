@@ -76,3 +76,11 @@ pub fn u32() -> u32 {
     fill(&mut b);
     u32::from_le_bytes(b)
 }
+
+/// `runtime.fastrandn(n uint32) uint32` — uniform in `[0, n)`.
+pub fn fastrandn(n: u32) -> u32 {
+    if n <= 1 {
+        return 0;
+    }
+    u32() % n
+}

@@ -9,6 +9,8 @@
 //! * [`tun`], [`bind`] — OS integration (TUN fd, UDP sockets, `SO_MARK`).
 //! * [`jni`] — the Android entry points (same symbols as the old Go library).
 
+pub mod noise_helpers;
+pub mod types;
 pub mod allowedips;
 pub mod bind;
 pub mod blake2s;
