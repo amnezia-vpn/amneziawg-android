@@ -45,17 +45,40 @@ if ! command -v "${CARGO}" >/dev/null 2>&1; then
     exit 1
 fi
 
+# TARGET and SYSROOT come from the NDK toolchain via CMake.  If they are empty
+# the script used to carry on and hand rustc `-clang` as the linker, which fails
+# in a way that is hard to read, so fail loudly instead.
+: "${TARGET:?TARGET (the NDK target triple) was not passed by CMake}"
+: "${SYSROOT:?SYSROOT (the NDK sysroot) was not passed by CMake}"
+
 # The NDK toolchain exported by CMake is what the Rust linker must use.
-NDK_BIN="${SYSROOT}/usr/bin"
-CC_BIN="${TARGET}-clang"
-case "${TARGET}" in
-    armv7a-linux-androideabi*) CC_BIN="armv7a-linux-androideabi${TARGET#armv7a-linux-androideabi}-clang" ;;
-    *) CC_BIN="${TARGET}-clang" ;;
+#
+# The wrapper has to be named after the *clang* triple plus the API level
+# (`aarch64-linux-android24-clang`). Do not build that name out of
+# CMAKE_C_COMPILER_TARGET: the NDK sets it to the LLVM triple
+# (`aarch64-none-linux-android`), which is not a file name, and it carries no
+# API level. The ABI is authoritative instead. CMAKE_C_COMPILER points at the
+# real clang, so its directory is the NDK's bin/ whatever the sysroot layout is.
+case "${ABI}" in
+    arm64-v8a | arm64) CLANG_TRIPLE="aarch64-linux-android" ;;
+    armeabi-v7a | arm) CLANG_TRIPLE="armv7a-linux-androideabi" ;;
+    i686 | x86)        CLANG_TRIPLE="i686-linux-android" ;;
+    x86_64)            CLANG_TRIPLE="x86_64-linux-android" ;;
 esac
-if [ -x "${NDK_BIN}/${CC_BIN}" ]; then
-    LINKER="${NDK_BIN}/${CC_BIN}"
-else
-    LINKER="${CC:-${CC_BIN}}"
+
+API_LEVEL="${ANDROID_API_LEVEL:-21}"
+CC_BIN="${CLANG_TRIPLE}${API_LEVEL}-clang"
+
+LINKER=""
+for DIR in "$(dirname "${CC:-/nonexistent}")" "${SYSROOT}/../bin" "${SYSROOT}/usr/bin"; do
+    if [ -x "${DIR}/${CC_BIN}" ]; then
+        LINKER="${DIR}/${CC_BIN}"
+        break
+    fi
+done
+if [ -z "${LINKER}" ]; then
+    echo "awg-tunnel: no NDK clang wrapper named ${CC_BIN} (looked next to CC=${CC:-unset}, in ${SYSROOT}/../bin)" >&2
+    exit 1
 fi
 
 CARGO_TARGET_ENV="CARGO_TARGET_$(echo "${RUST_TARGET}" | tr 'a-z-' 'A-Z_')_LINKER"

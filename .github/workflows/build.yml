@@ -1,145 +1,229 @@
-name: Android build (signed AAB / debug APK)
-run-name: "Android • ${{ inputs.target }} • ${{ inputs.ref || github.ref_name }}"
+name: Android build
 
+# Runs on every push, to every branch, and on every pull request that targets
+# master. This repository's default branch is `master`, and a workflow listed
+# under `on.push` is executed no matter which branch the workflow file lives on,
+# so a push to a topic branch builds that branch. `workflow_dispatch` is kept for
+# manual runs: pressing "Run workflow" in the Actions tab feeds the inputs below,
+# while a push leaves them unset and the defaults apply.
 on:
+  push:
+  pull_request:
+    branches: [master]
   workflow_dispatch:
     inputs:
       target:
         description: "What to build"
         type: choice
         required: true
-        default: release_aab
+        default: debug_apk
         options:
-        - release_aab
-        - debug_apk
+          - debug_apk
+          - release_aab
       ref:
-        description: "Git ref (branch/tag/sha)"
+        description: "Git ref (branch/tag/sha); empty means the pushed ref"
+        type: string
         required: false
-        default: "master"
+
+run-name: >-
+  Android • ${{ inputs.target || 'debug_apk' }} •
+  ${{ inputs.ref || github.ref_name }} • ${{ github.sha }}
+
+concurrency:
+  # A newer push supersedes an in-flight build of the same ref.
+  group: android-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # AGP 8.13's default NDK; settings.gradle.kts pins the same major version.
+  ANDROID_NDK_VERSION: "27.0.12077973"
 
 jobs:
   build:
-    name: "Build (${{ inputs.target }})"
     runs-on: ubuntu-latest
+    timeout-minutes: 60
 
     steps:
-    - name: Checkout
-      uses: actions/checkout@v4
-      with:
-        ref: ${{ inputs.ref }}
-        submodules: recursive
-        fetch-depth: 0
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          submodules: recursive
+          fetch-depth: 0
 
-    - name: Set up JDK
-      uses: actions/setup-java@v4
-      with:
-        distribution: temurin
-        java-version: "17"
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
 
-    - name: Set up Gradle
-      uses: gradle/actions/setup-gradle@v4
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
 
-    - name: Set up Android SDK
-      uses: android-actions/setup-android@v3
-      with:
-        # The legacy "tools" package (part of the action's default) was removed
-        # from Google's SDK repository; AGP downloads whatever else it needs.
-        packages: platform-tools
+      # The ubuntu-latest image ships a complete SDK at /usr/local/lib/android/sdk
+      # with ANDROID_HOME/ANDROID_SDK_ROOT already exported, so this step is a
+      # top-up, not a setup. android-actions/setup-android@v3 is deliberately not
+      # used: it calls a cmdline-tools/sdkmanager that has been failing with exit
+      # code 1 on the hosted image.
+      - name: Install SDK packages and Rust Android targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "Using Android SDK at ${SDK}"
+          echo "ANDROID_SDK_ROOT=${SDK}" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=${SDK}" >> "$GITHUB_ENV"     # AGP still reads this one
 
-    - name: Configure build
-      id: cfg
-      shell: bash
-      run: |
-        set -euo pipefail
-        case "${{ inputs.target }}" in
-          release_aab)
-            echo "gradle_task=bundleRelease" >> "$GITHUB_OUTPUT"
-            echo "kind=aab" >> "$GITHUB_OUTPUT"
-            echo "artifact_name=release-aab" >> "$GITHUB_OUTPUT"
-            echo "needs_signing=true" >> "$GITHUB_OUTPUT"
-            ;;
-          debug_apk)
-            echo "gradle_task=assembleDebug" >> "$GITHUB_OUTPUT"
-            echo "kind=apk" >> "$GITHUB_OUTPUT"
-            echo "artifact_name=debug-apk" >> "$GITHUB_OUTPUT"
-            echo "needs_signing=false" >> "$GITHUB_OUTPUT"
-            ;;
-          *)
-            echo "Unknown target: ${{ inputs.target }}" >&2
+          # Pick the first sdkmanager that answers, and never let it fail the job:
+          # everything below is downloadable by AGP itself if this cannot work.
+          SDKMANAGER=""
+          for candidate in \
+              "${SDK}/cmdline-tools/latest/bin/sdkmanager" \
+              "${SDK}/cmdline-tools/16.0/bin/sdkmanager" \
+              "${SDK}/cmdline-tools/bin/sdkmanager"; do
+            if [ -x "${candidate}" ] && "${candidate}" --version >/dev/null 2>&1; then
+              SDKMANAGER="${candidate}"
+              break
+            fi
+          done
+          if [ -n "${SDKMANAGER}" ]; then
+            echo "sdkmanager: ${SDKMANAGER}"
+            yes | timeout 600 "${SDKMANAGER}" --licenses > /dev/null 2>&1 || true
+            timeout 900 "${SDKMANAGER}" --install \
+                "platform-tools" \
+                "platforms;android-36" \
+                "build-tools;36.0.0" \
+                "cmake;3.22.1" \
+                "ndk;${ANDROID_NDK_VERSION}" || true
+          else
+            echo "::warning::sdkmanager not found; relying on what the image provides"
+          fi
+
+          # The tunnel is cross-compiled from Rust (tunnel/rust), so cargo must
+          # exist and every Android target has to be installed.
+          if ! command -v rustup > /dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          # shellcheck disable=SC1090
+          source "${HOME}/.cargo/env"
+          rustup target add \
+              aarch64-linux-android \
+              armv7-linux-androideabi \
+              i686-linux-android \
+              x86_64-linux-android
+          cargo --version
+
+      - name: Configure build
+        id: cfg
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A push/detached HEAD builds a debug APK, which needs no keystore.
+          TARGET="${{ inputs.target }}"
+          if [ -z "${TARGET}" ]; then
+            TARGET="debug_apk"
+          fi
+          case "${TARGET}" in
+            release_aab)
+              {
+                echo "gradle_task=bundleRelease"
+                echo "kind=aab"
+                echo "artifact_name=release-aab"
+                echo "needs_signing=true"
+              } >> "$GITHUB_OUTPUT"
+              ;;
+            debug_apk)
+              {
+                echo "gradle_task=assembleDebug"
+                echo "kind=apk"
+                echo "artifact_name=debug-apk"
+                echo "needs_signing=false"
+              } >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "Unknown target: ${TARGET}" >&2
+              exit 1
+              ;;
+          esac
+          echo "target=${TARGET}" >> "$GITHUB_OUTPUT"
+
+      - name: Check the Rust tunnel on the host
+        shell: bash
+        working-directory: tunnel/rust
+        run: |
+          set -euo pipefail
+          # Cheap signal before the multi-ABI Android build: the crate has no
+          # dependencies, so this stays fast.
+          cargo test --offline
+
+      - name: Decode keystore from secret
+        if: ${{ steps.cfg.outputs.needs_signing == 'true' }}
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_B64}" ]; then
+            echo "Missing secret ANDROID_KEYSTORE_BASE64" >&2
             exit 1
-            ;;
-        esac
+          fi
+          echo "${KEYSTORE_B64}" | base64 --decode > release.keystore.jks
+          echo "KEYSTORE_PATH=${PWD}/release.keystore.jks" >> "$GITHUB_ENV"
 
-    - name: Decode keystore from secret
-      if: ${{ steps.cfg.outputs.needs_signing == 'true' }}
-      shell: bash
-      env:
-        KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-      run: |
-        set -euo pipefail
-        if [[ -z "${KEYSTORE_B64}" ]]; then
-          echo "Missing secret ANDROID_KEYSTORE_BASE64" >&2
-          exit 1
-        fi
-        echo "${KEYSTORE_B64}" | base64 --decode > release.keystore.jks
-        echo "KEYSTORE_PATH=${PWD}/release.keystore.jks" >> "$GITHUB_ENV"
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew --no-daemon --stacktrace ${{ steps.cfg.outputs.gradle_task }}
 
-    - name: Build
-      shell: bash
-      run: |
-        set -euo pipefail
-        chmod +x ./gradlew
-        ./gradlew --no-daemon --stacktrace ${{ steps.cfg.outputs.gradle_task }}
+      - name: Locate built artifact
+        id: locate
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.cfg.outputs.kind }}" = "aab" ]; then
+            FILE="./ui/build/outputs/bundle/release/ui-release.aab"
+          else
+            FILE="./ui/build/outputs/apk/debug/ui-debug.apk"
+          fi
+          if [ ! -f "${FILE}" ]; then
+            echo "Built artifact not found at ${FILE}" >&2
+            ls -R ./ui/build/outputs >&2 || true
+            exit 1
+          fi
+          echo "built_file=${FILE}" >> "$GITHUB_OUTPUT"
 
-    - name: Locate built artifact
-      id: locate
-      shell: bash
-      run: |
-        set -euo pipefail
-        
-        if [[ "${{ steps.cfg.outputs.kind }}" == "aab" ]]; then
-          FILE="./ui/build/outputs/bundle/release/ui-release.aab"
-        else
-          FILE="./ui/build/outputs/apk/debug/ui-debug.apk"
-        fi
-        
-        if [[ -z "${FILE}" ]]; then
-          echo "Built file not found" >&2
-          exit 1
-        fi
-        
-        echo "built_file=${FILE}" >> "$GITHUB_OUTPUT"
+      - name: Sign AAB
+        if: ${{ steps.cfg.outputs.needs_signing == 'true' }}
+        id: sign
+        shell: bash
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          AAB="${{ steps.locate.outputs.built_file }}"
+          SIGNED_AAB="${AAB%.aab}-signed.aab"
+          if [ -z "${KEYSTORE_PASSWORD}" ] || [ -z "${KEY_ALIAS}" ]; then
+            echo "Missing one of secrets: ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS" >&2
+            exit 1
+          fi
+          jarsigner \
+            -keystore "${KEYSTORE_PATH}" \
+            -storepass "${KEYSTORE_PASSWORD}" \
+            -signedjar "${SIGNED_AAB}" \
+            "${AAB}" \
+            "${KEY_ALIAS}"
+          echo "final_file=${SIGNED_AAB}" >> "$GITHUB_OUTPUT"
 
-    - name: Sign AAB
-      if: ${{ steps.cfg.outputs.needs_signing == 'true' }}
-      id: sign
-      shell: bash
-      env:
-        KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-        KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-      run: |
-        set -euo pipefail
-        
-        AAB="${{ steps.locate.outputs.built_file }}"
-        SIGNED_AAB="${AAB%.aab}-signed.aab"
-        
-        if [[ -z "${KEYSTORE_PASSWORD}" || -z "${KEY_ALIAS}" ]]; then
-          echo "Missing one of secrets: ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS" >&2
-          exit 1
-        fi
-        
-        jarsigner \
-          -keystore "${KEYSTORE_PATH}" \
-          -storepass "${KEYSTORE_PASSWORD}" \
-          -signedjar "${SIGNED_AAB}" \
-          "${AAB}" \
-          "${KEY_ALIAS}"
-        
-        echo "final_file=${SIGNED_AAB}" >> "$GITHUB_OUTPUT"
-
-    - name: Upload artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: ${{ steps.cfg.outputs.artifact_name }}
-        path: ${{ steps.sign.outputs.final_file || steps.locate.outputs.built_file }}
-        if-no-files-found: error
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.cfg.outputs.artifact_name }}
+          path: ${{ steps.sign.outputs.final_file || steps.locate.outputs.built_file }}
+          if-no-files-found: error
