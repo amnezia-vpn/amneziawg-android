@@ -1619,12 +1619,16 @@ fn udp_reader(device: Arc<Inner>, sock: Arc<UdpSock>) {
                 let mut data = buf[..n].to_vec();
                 dispatch(&device, &mut data, from);
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(1)),
-            Err(_) => {
+            Ok(None) | Err(_) => {
+                // Drain the socket, then park in `poll()` instead of spinning;
+                // a 100 ms timeout keeps shutdown responsive.
                 if device.closed() {
                     return;
                 }
-                std::thread::sleep(Duration::from_millis(1));
+                if let Err(e) = crate::bind::wait_readable(sock.raw_fd(), 100) {
+                    trace(&format!("udp poll failed: {e}"));
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
         }
     }
@@ -1638,14 +1642,27 @@ fn tun_reader(device: Arc<Inner>) {
         }
         match device.tun.read(&mut buf) {
             Ok(n) if n > 0 => dispatch_tun(&device, &buf[..n]),
-            Ok(_) => std::thread::sleep(Duration::from_millis(1)),
+            Ok(_) => {
+                // EAGAIN: wait for the interface to become readable.
+                if device.closed() {
+                    return;
+                }
+                if let Err(e) = device.tun.wait_readable(100) {
+                    trace(&format!("tun poll failed: {e}"));
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
             Err(e) => {
                 if e.kind() == std::io::ErrorKind::WouldBlock {
-                    std::thread::sleep(Duration::from_millis(1));
+                    if let Err(e) = device.tun.wait_readable(100) {
+                        trace(&format!("tun poll failed: {e}"));
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                 } else if device.closed() {
                     return;
                 } else {
-                    std::thread::sleep(Duration::from_millis(2));
+                    trace(&format!("tun read failed: {e}"));
+                    std::thread::sleep(Duration::from_millis(10));
                 }
             }
         }

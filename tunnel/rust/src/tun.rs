@@ -92,6 +92,11 @@ impl TunDevice {
         self.fd
     }
 
+    /// Block until the tun has a packet ready (or the timeout expires).
+    pub fn wait_readable(&self, timeout_ms: i32) -> io::Result<bool> {
+        crate::bind::wait_readable(self.fd, timeout_ms)
+    }
+
     pub fn ifindex(&self) -> u32 {
         let mut c = [0u8; 16];
         let n = self.name.as_bytes();

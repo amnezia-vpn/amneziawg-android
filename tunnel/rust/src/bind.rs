@@ -20,6 +20,43 @@ extern "C" {
     fn setsockopt(fd: i32, level: i32, name: i32, val: *const core::ffi::c_void, len: u32) -> i32;
     fn close(fd: i32) -> i32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
+}
+
+/// `struct pollfd` (Linux/Android: 8 bytes per entry).
+#[repr(C)]
+pub struct PollFd {
+    pub fd: i32,
+    pub events: i16,
+    pub revents: i16,
+}
+
+pub const POLLIN: i16 = 0x001;
+
+/// Block until `fd` is readable or `timeout_ms` elapses (>= 0: readable, 0:
+/// timeout, < 0: error).  `EINTR` is retried, so callers can use this with
+/// short timeouts and still notice shutdown flags.
+pub fn wait_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
+    let mut pfd = PollFd { fd, events: POLLIN, revents: 0 };
+    loop {
+        pfd.revents = 0;
+        let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
+        if rc > 0 {
+            // POLLERR / POLLHUP / POLLNVAL must not turn into a hot loop.
+            if pfd.revents & POLLIN != 0 {
+                return Ok(true);
+            }
+            return Err(io::Error::new(io::ErrorKind::Other, "socket not readable"));
+        }
+        if rc == 0 {
+            return Ok(false);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(EINTR) {
+            continue;
+        }
+        return Err(err);
+    }
 }
 
 const AF_INET: i32 = 2;
