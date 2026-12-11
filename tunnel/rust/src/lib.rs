@@ -33,4 +33,5 @@ pub mod obf;
 pub mod rand;
 pub mod replay;
 pub mod tun;
+pub mod transport;
 pub mod uapi;

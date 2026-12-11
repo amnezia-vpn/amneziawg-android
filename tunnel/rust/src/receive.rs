@@ -288,7 +288,9 @@ pub fn sequential_receive_batch(device: &Arc<Device>, peer: &Arc<Peer>, containe
             valid_tail_packet = Some(i);
             if peer.received_with_keypair(&keypair) {
                 if let Some(ep) = e.endpoint {
-                    peer.set_endpoint_from_packet(ep);
+                    if device.endpoint_roaming_allowed() {
+                        peer.set_endpoint_from_packet(ep);
+                    }
                 }
                 peer.timers_handshake_complete();
                 crate::send::send_staged_packets(peer);
@@ -362,7 +364,9 @@ pub fn sequential_receive_batch(device: &Arc<Device>, peer: &Arc<Peer>, containe
             valid_tail_packet.and_then(|i| c.elems.get(i).and_then(|e| e.lock().unwrap().endpoint))
         };
         if let Some(ep) = endpoint {
-            peer.set_endpoint_from_packet(ep);
+            if device.endpoint_roaming_allowed() {
+                peer.set_endpoint_from_packet(ep);
+            }
         }
         keep_key_fresh_receiving(peer);
         peer.timers_any_authenticated_packet_traversal();
@@ -451,7 +455,9 @@ pub fn handle_handshake_element(device: &Arc<Device>, elem: &QueueHandshakeEleme
             };
             peer.timers_any_authenticated_packet_traversal();
             peer.timers_any_authenticated_packet_received();
-            peer.set_endpoint_from_packet(elem.endpoint);
+            if device.endpoint_roaming_allowed() {
+                peer.set_endpoint_from_packet(elem.endpoint);
+            }
             device.log_verbosef(&format!("{} - Received handshake initiation", peer.name()));
             peer.rx_bytes.fetch_add(elem.packet.len() as u64, Ordering::Relaxed);
             let _ = crate::send::send_handshake_response(device, &peer);
@@ -474,7 +480,9 @@ pub fn handle_handshake_element(device: &Arc<Device>, elem: &QueueHandshakeEleme
                     return;
                 }
             };
-            peer.set_endpoint_from_packet(elem.endpoint);
+            if device.endpoint_roaming_allowed() {
+                peer.set_endpoint_from_packet(elem.endpoint);
+            }
             device.log_verbosef(&format!("{} - Received handshake response", peer.name()));
             peer.rx_bytes.fetch_add(elem.packet.len() as u64, Ordering::Relaxed);
             peer.timers_any_authenticated_packet_traversal();

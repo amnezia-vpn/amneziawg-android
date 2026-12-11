@@ -53,7 +53,8 @@ fn b64_to_hex(s: &str) -> String {
     hex_encode(&out)
 }
 
-fn awg_settings(private: [u8; 32], port: u16, peer: [u8; 32], endpoint: &str) -> String {
+fn awg_settings_with(private: [u8; 32], port: u16, peer: [u8; 32], endpoint: &str, extra: &str) -> String {
+    // `extra` holds device-level keys, which must precede `public_key`.
     format!(
         "private_key={}\n\
          listen_port={}\n\
@@ -81,6 +82,11 @@ fn awg_settings(private: [u8; 32], port: u16, peer: [u8; 32], endpoint: &str) ->
         hex_encode(&peer),
         endpoint
     )
+    .replacen("replace_peers=true", &format!("{extra}replace_peers=true"), 1)
+}
+
+fn awg_settings(private: [u8; 32], port: u16, peer: [u8; 32], endpoint: &str) -> String {
+    awg_settings_with(private, port, peer, endpoint, "")
 }
 
 fn ipv4_packet(src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
@@ -262,6 +268,139 @@ fn keepalive_refreshes_endpoint_and_timers() {
     let n = wait_read(&tun_b, &mut buf, Duration::from_secs(5));
     assert_eq!(n, pkt2.len(), "packet lost after S4 change");
     assert_eq!(&buf[..n], &pkt2[..], "packet corrupted after S4 change");
+
+    drop(dev_a);
+    drop(dev_b);
+}
+
+/// "Режим TCP-over-UDP" is the safe direction: the applications' TCP rides in
+/// the tunnel's UDP datagrams, so the switch must be accepted, reported, and
+/// leave the (already-UDP) transport untouched.
+#[test]
+fn tcp_over_udp_switch_keeps_datagram_transport() {
+    let a_priv = curve25519::clamp([77u8; 32]);
+    let b_priv = curve25519::clamp([88u8; 32]);
+    let a_pub = curve25519::public_key(a_priv);
+    let b_pub = curve25519::public_key(b_priv);
+
+    let tun_a = tun_pair().expect("tun pair A");
+    let tun_b = tun_pair().expect("tun pair B");
+    let dev_a = DeviceHandle::new(
+        tun_a.device_fd,
+        "tunA",
+        &awg_settings_with(a_priv, 0, b_pub, "127.0.0.1:9", "tcp_over_udp=on\n"),
+    )
+    .expect("device A");
+    let dev_b = DeviceHandle::new(
+        tun_b.device_fd,
+        "tunB",
+        &awg_settings_with(b_priv, 0, a_pub, "127.0.0.1:9", "tcp_over_udp=on\n"),
+    )
+    .expect("device B");
+
+    // The switch must not change the wire format.
+    assert_eq!(dev_a.device.transport_mode(), awg_tunnel::transport::TransportMode::Udp);
+
+    let port_a = dev_a.device.listen_port();
+    let port_b = dev_b.device.listen_port();
+    dev_a
+        .device
+        .set_peer_endpoint(&NoisePublicKey(b_pub), format!("127.0.0.1:{port_b}").parse().unwrap())
+        .unwrap();
+    dev_b
+        .device
+        .set_peer_endpoint(&NoisePublicKey(a_pub), format!("127.0.0.1:{port_a}").parse().unwrap())
+        .unwrap();
+
+    // A TCP segment (IPv4 proto 6) inside the tunnel, which is what this mode
+    // is named after.
+    let mut tcp = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], b"GET / HTTP/1.1\r\n\r\n");
+    tcp[9] = 6;
+    write_tun(&tun_a, &tcp);
+    let mut buf = vec![0u8; 2048];
+    let n = wait_read(&tun_b, &mut buf, Duration::from_secs(5));
+    assert_eq!(n, tcp.len(), "TCP segment did not reach B");
+    assert_eq!(&buf[..n], &tcp[..], "TCP segment corrupted in transit");
+
+    let dump = dev_a.device.stats();
+    assert!(dump.contains("transport_mode=udp\n"), "dump: {dump}");
+    assert!(dump.contains("tcp_over_udp=1\n"), "dump should report the switch: {dump}");
+
+    drop(dev_a);
+    drop(dev_b);
+}
+
+/// "Режим UDP-over-TCP": the datagrams travel inside framed TCP streams and both
+/// ends must still handshake and carry IP packets. Also checks that the two
+/// switch keys are validated (they are opposites).
+#[test]
+fn udp_over_tcp_carries_the_tunnel() {
+    let a_priv = curve25519::clamp([55u8; 32]);
+    let b_priv = curve25519::clamp([66u8; 32]);
+    let a_pub = curve25519::public_key(a_priv);
+    let b_pub = curve25519::public_key(b_priv);
+
+    let tun_a = tun_pair().expect("tun pair A");
+    let tun_b = tun_pair().expect("tun pair B");
+    // Both terminals are started on TCP, with the endpoint left as a
+    // placeholder until the real listen ports are known.
+    let dev_a = DeviceHandle::new(
+        tun_a.device_fd,
+        "tunA",
+        &awg_settings_with(a_priv, 0, b_pub, "127.0.0.1:9", "udp_over_tcp=on\n"),
+    )
+    .expect("device A");
+    let dev_b = DeviceHandle::new(
+        tun_b.device_fd,
+        "tunB",
+        &awg_settings_with(b_priv, 0, a_pub, "127.0.0.1:9", "udp_over_tcp=on\n"),
+    )
+    .expect("device B");
+
+    let port_a = dev_a.device.listen_port();
+    let port_b = dev_b.device.listen_port();
+    assert!(port_a != 0 && port_b != 0, "TCP transport must be listening");
+    assert_eq!(
+        dev_a.device.transport_mode(),
+        awg_tunnel::transport::TransportMode::Tcp,
+        "the config switch must select the TCP transport"
+    );
+
+    dev_a
+        .device
+        .set_peer_endpoint(&NoisePublicKey(b_pub), format!("127.0.0.1:{port_b}").parse().unwrap())
+        .unwrap();
+    dev_b
+        .device
+        .set_peer_endpoint(&NoisePublicKey(a_pub), format!("127.0.0.1:{port_a}").parse().unwrap())
+        .unwrap();
+
+    // A -> B over TCP.
+    let pkt = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], b"hello over tcp");
+    write_tun(&tun_a, &pkt);
+    let mut buf = vec![0u8; 2048];
+    let n = wait_read(&tun_b, &mut buf, Duration::from_secs(10));
+    assert_eq!(n, pkt.len(), "A->B failed over the TCP transport");
+    assert_eq!(&buf[..n], &pkt[..], "A->B packet corrupted over TCP");
+
+    // B -> A over the same link (the server accepts, the client dialled once).
+    let pkt2 = ipv4_packet([10, 0, 0, 2], [10, 0, 0, 1], b"pong over tcp");
+    write_tun(&tun_b, &pkt2);
+    let n = wait_read(&tun_a, &mut buf, Duration::from_secs(10));
+    assert_eq!(n, pkt2.len(), "B->A failed over the TCP transport");
+    assert_eq!(&buf[..n], &pkt2[..], "B->A packet corrupted over TCP");
+
+    // The uapi dump must report the mode it is actually using.
+    let dump = dev_a.device.stats();
+    assert!(dump.contains("transport_mode=tcp\n"), "dump should report tcp: {dump}");
+    assert!(dump.contains("udp_over_tcp=1\n"), "dump should report the switch");
+
+    // Both switches at once is a configuration error, not a silent choice.
+    let err = dev_a
+        .device
+        .ipc_set("udp_over_tcp=on\ntcp_over_udp=on")
+        .expect_err("contradictory switches must be rejected");
+    assert!(err.contains("mutually exclusive"), "unexpected error: {err}");
 
     drop(dev_a);
     drop(dev_b);

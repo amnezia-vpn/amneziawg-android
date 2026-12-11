@@ -218,11 +218,9 @@ impl Peer {
             val
         };
         {
-            let guard = device.net.bind.read().unwrap();
-            let bind = guard.as_ref().ok_or("no bind")?;
             let mut total = 0u64;
             for b in buffers {
-                bind.send(b, endpoint).map_err(|e| e.to_string())?;
+                device.transport_send(b, endpoint)?;
                 total += b.len() as u64;
             }
             self.tx_bytes.fetch_add(total, Ordering::Relaxed);

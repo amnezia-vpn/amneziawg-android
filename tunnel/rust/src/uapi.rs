@@ -98,6 +98,8 @@ pub fn parse_ip(s: &str) -> Result<IpAddr, String> {
 
 #[derive(Clone, Debug, Default)]
 pub struct SetConfig {
+    /// `[Interface]` `TransportMode=udp|tcp` (or the two switch keys below).
+    pub transport: crate::transport::TransportConfig,
     pub private_key: Option<[u8; 32]>,
     pub listen_port: Option<u16>,
     pub fwmark: Option<u32>,
@@ -315,6 +317,19 @@ pub fn parse_set(input: &str) -> Result<SetConfig, String> {
                 "max_handshake_attempts" => {
                     cfg.obfuscation.max_handshake_attempts =
                         Some(UintRange::parse(value).map_err(|e| format!("failed to parse max_handshake_attempts: {e}"))?)
+                }
+                "transportmode" | "transport_mode" => {
+                    cfg.transport.mode = match crate::transport::TransportMode::parse(value) {
+                        Ok(crate::transport::TransportMode::Tcp) => crate::transport::TransportModeConfig::Tcp,
+                        Ok(crate::transport::TransportMode::Udp) => crate::transport::TransportModeConfig::Udp,
+                        Err(e) => return Err(e),
+                    }
+                }
+                "tcp_over_udp" | "tcpoverudp" => {
+                    cfg.transport.tcp_over_udp = parse_bool(value).map_err(|e| format!("failed to parse tcp_over_udp: {e}"))?
+                }
+                "udp_over_tcp" | "udpovertcp" | "udp_over_tcp_mode" => {
+                    cfg.transport.udp_over_tcp = parse_bool(value).map_err(|e| format!("failed to parse udp_over_tcp: {e}"))?
                 }
                 "disable_cookies" => {
                     cfg.obfuscation.disable_cookies = Some(parse_bool(value).map_err(|e| format!("failed to parse disable_cookies: {e}"))?)

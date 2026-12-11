@@ -292,6 +292,9 @@ pub struct Device {
 
     // runtime bits that have no Go counterpart but are needed on Android
     pub listen_port: AtomicU32,
+    /// `TransportMode` / "TCP-over-UDP" / "UDP-over-TCP" switches.
+    pub transport: Mutex<crate::transport::TransportConfig>,
+
     pub broken_roaming: AtomicBool,
     pub next_peer_id: AtomicU64,
 
@@ -304,6 +307,9 @@ pub struct Device {
 
 pub struct Net {
     pub bind: RwLock<Option<Arc<Bind>>>,
+    /// Set only in `TransportMode::Tcp`: frames carry the datagrams instead of
+    /// the UDP sockets above (see `crate::transport`).
+    pub tcp: RwLock<Option<Arc<crate::transport::TcpTransport>>>,
 }
 
 pub struct StaticIdentity {
@@ -399,7 +405,7 @@ impl Device {
             self_weak: Mutex::new(weak.clone()),
             state: AtomicU32::new(0),
             state_mutex: Mutex::new(()),
-            net: Net { bind: RwLock::new(None) },
+            net: Net { bind: RwLock::new(None), tcp: RwLock::new(None) },
             static_identity: RwLock::new(StaticIdentity { private_key: [0u8; 32], public_key: Npk::default() }),
             peers: RwLock::new(HashMap::new()),
             peer_ids: RwLock::new(HashMap::new()),
@@ -416,6 +422,7 @@ impl Device {
                 outbound_elements: WaitPool::new(PREALLOCATED_BUFFERS_PER_POOL as u32, QueueOutboundElement::default),
             },
             workers: crate::queue::WaitGroup::new(),
+            transport: Mutex::new(crate::transport::TransportConfig::default()),
             queue: Queues {
                 encryption: OutboundQueue { c: Channel::new(QUEUE_OUTBOUND_SIZE), wg: crate::queue::WaitGroup::new() },
                 decryption: InboundQueue { c: Channel::new(QUEUE_INBOUND_SIZE), wg: crate::queue::WaitGroup::new() },
@@ -654,12 +661,29 @@ impl Device {
     // -- bind --------------------------------------------------------------
 
     /// `(device *Device) BindUpdate() error`
+    /// Effective transport mode from the configuration switches.
+    pub fn transport_mode(&self) -> crate::transport::TransportMode {
+        self.transport.lock().unwrap().mode()
+    }
+
+    /// `false` when the transport cannot roam: a TCP link is bound to the
+    /// endpoint we dialled, and the source address of a received frame is the
+    /// peer's ephemeral port, not its listen port. Letting that overwrite the
+    /// endpoint would make us dial ourselves.
+    pub fn endpoint_roaming_allowed(&self) -> bool {
+        self.transport_mode() == crate::transport::TransportMode::Udp
+    }
+
     pub fn bind_update(&self) -> Result<(), String> {
         // close existing sockets
         self.bind_close();
 
         if !self.is_up() {
             return Ok(());
+        }
+
+        if self.transport_mode() == crate::transport::TransportMode::Tcp {
+            return self.bind_update_tcp();
         }
 
         let port = self.listen_port.load(Ordering::Relaxed) as u16;
@@ -699,6 +723,54 @@ impl Device {
     /// `(device *Device) BindClose() error`
     pub fn bind_close(&self) {
         *self.net.bind.write().unwrap() = None;
+        if let Some(tcp) = self.net.tcp.write().unwrap().take() {
+            tcp.close();
+        }
+    }
+
+    /// `TransportMode::Tcp`: one listener plus a framed link per peer. The
+    /// handshake/data pipeline is unchanged - `send_buffers` writes frames and
+    /// the reader threads hand complete datagrams back to the receive path.
+    fn bind_update_tcp(&self) -> Result<(), String> {
+        let port = self.listen_port.load(Ordering::Relaxed) as u16;
+        let tcp = crate::transport::TcpTransport::open(port).map_err(|e| e.to_string())?;
+        let actual = tcp.port;
+        self.listen_port.store(actual as u32, Ordering::Relaxed);
+        let mark = self.fwmark.load(Ordering::Relaxed);
+        if mark != 0 {
+            let _ = tcp.set_mark(mark);
+        }
+        // Roaming cannot work over a connected stream, so keep the configured
+        // endpoint pinned; the tunnel still re-authenticates every packet.
+        for peer in self.peers.read().unwrap().values() {
+            peer.mark_endpoint_src_for_clearing();
+        }
+        self.log_verbosef(&format!(
+            "UDP-over-TCP transport: listening on {} (TCP_NODELAY enabled)",
+            actual
+        ));
+        *self.net.tcp.write().unwrap() = Some(tcp.clone());
+        tcp.start(self.arc());
+        Ok(())
+    }
+
+    /// Transport-level socket for `poll()`: the UDP socket in datagram mode,
+    /// the trace socket in TCP mode.
+    fn transport_wait_readable(&self, timeout_ms: i32) -> bool {
+        if let Some(tcp) = self.net.tcp.read().unwrap().as_ref() {
+            return tcp.wait_readable(timeout_ms).unwrap_or(false);
+        }
+        false
+    }
+
+    /// Send one datagram on the active transport.
+    pub fn transport_send(&self, buf: &[u8], endpoint: SocketAddr) -> Result<(), String> {
+        if let Some(tcp) = self.net.tcp.read().unwrap().as_ref().cloned() {
+            return tcp.send(buf, endpoint).map(|_| ()).map_err(|e| e.to_string());
+        }
+        let guard = self.net.bind.read().unwrap();
+        let bind = guard.as_ref().ok_or("no bind")?;
+        bind.send(buf, endpoint).map(|_| ()).map_err(|e| e.to_string())
     }
 
     /// `(device *Device) BindSetMark(mark uint32) error`
@@ -1159,6 +1231,24 @@ impl Device {
             self.timings.max_handshake_attemps.store(Self::range_from_noise(v));
         }
 
+        // Transport switches: validate before touching anything else, then
+        // rebind if the effective mode changed (TCP <-> UDP are different
+        // socket families, so a live switch must restart the listener).
+        cfg.transport.validate()?;
+        let old_mode = self.transport_mode();
+        *self.transport.lock().unwrap() = cfg.transport;
+        let new_mode = self.transport_mode();
+        if new_mode != old_mode {
+            if new_mode == crate::transport::TransportMode::Tcp {
+                self.log_verbosef("Transport mode: UDP-over-TCP (frames in TCP, TCP_NODELAY on)");
+            } else {
+                self.log_verbosef("Transport mode: datagrams over UDP");
+            }
+            if self.is_up() {
+                self.bind_update()?;
+            }
+        }
+
         if cfg.replace_peers {
             self.remove_all_peers();
         }
@@ -1252,6 +1342,16 @@ impl Device {
         for (name, v) in [("s1", &self.paddings_init), ("s2", &self.paddings_response), ("s3", &self.paddings_cookie), ("s4", &self.paddings_transport)] {
             if s(v) != 0 {
                 out.push_str(&format!("{name}={}\n", s(v)));
+            }
+        }
+        {
+            let cfg = *self.transport.lock().unwrap();
+            out.push_str(&format!("transport_mode={}\n", cfg.mode().as_uapi()));
+            if cfg.tcp_over_udp {
+                out.push_str("tcp_over_udp=1\n");
+            }
+            if cfg.udp_over_tcp {
+                out.push_str("udp_over_tcp=1\n");
             }
         }
         for (name, r) in [
