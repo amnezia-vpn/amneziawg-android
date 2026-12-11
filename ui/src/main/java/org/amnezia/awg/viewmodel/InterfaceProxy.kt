@@ -228,6 +228,25 @@ class InterfaceProxy : BaseObservable, Parcelable {
             notifyPropertyChanged(BR.disableCookies)
         }
 
+    /** "Режим TCP-over-UDP" - safe direction, carries TCP inside the tunnel's UDP datagrams. */
+    @get:Bindable
+    var tcpOverUdp: Boolean = false
+        set(value) {
+            field = value
+            // The two modes are opposites; turning one on turns the other off.
+            if (value) udpOverTcp = false
+            notifyPropertyChanged(BR.tcpOverUdp)
+        }
+
+    /** "Режим UDP-over-TCP" - frames the tunnel inside TCP with Nagle disabled. */
+    @get:Bindable
+    var udpOverTcp: Boolean = false
+        set(value) {
+            field = value
+            if (value) tcpOverUdp = false
+            notifyPropertyChanged(BR.udpOverTcp)
+        }
+
     @get:Bindable
     var privateKey: String = ""
         set(value) {
@@ -276,6 +295,8 @@ class InterfaceProxy : BaseObservable, Parcelable {
         maxHandshakeAttempts = parcel.readString() ?: ""
         randomTrailers = parcel.readString() ?: ""
         disableCookies = parcel.readString() ?: ""
+        tcpOverUdp = parcel.readInt() != 0
+        udpOverTcp = parcel.readInt() != 0
         privateKey = parcel.readString() ?: ""
     }
 
@@ -312,6 +333,8 @@ class InterfaceProxy : BaseObservable, Parcelable {
         maxHandshakeAttempts = other.maxHandshakeAttempts.orElse("")
         randomTrailers = other.randomTrailers.orElse("")
         disableCookies = other.disableCookies.orElse("")
+        tcpOverUdp = other.tcpOverUdp.map { isUapiOn(it) }.orElse(false)
+        udpOverTcp = other.udpOverTcp.map { isUapiOn(it) }.orElse(false)
         val keyPair = other.keyPair
         privateKey = keyPair.privateKey.toBase64()
     }
@@ -361,8 +384,21 @@ class InterfaceProxy : BaseObservable, Parcelable {
         if (maxHandshakeAttempts.isNotEmpty()) builder.parseMaxHandshakeAttempts(maxHandshakeAttempts)
         if (randomTrailers.isNotEmpty()) builder.parseRandomTrailers(randomTrailers)
         if (disableCookies.isNotEmpty()) builder.parseDisableCookies(disableCookies)
+        builder.parseTcpOverUdp(if (tcpOverUdp) "on" else "off")
+        builder.parseUdpOverTcp(if (udpOverTcp) "on" else "off")
         if (privateKey.isNotEmpty()) builder.parsePrivateKey(privateKey)
         return builder.build()
+    }
+
+    /**
+     * The config stores the transport switches as awg-quick style on/off strings
+     * (also accepting 1/true/yes), while the UI binds them as Boolean toggles.
+     */
+    private fun isUapiOn(value: String): Boolean {
+        return when (value.trim().lowercase()) {
+            "on", "1", "true", "yes", "t" -> true
+            else -> false
+        }
     }
 
     override fun writeToParcel(dest: Parcel, flags: Int) {
@@ -397,6 +433,8 @@ class InterfaceProxy : BaseObservable, Parcelable {
         dest.writeString(maxHandshakeAttempts)
         dest.writeString(randomTrailers)
         dest.writeString(disableCookies)
+        dest.writeInt(if (tcpOverUdp) 1 else 0)
+        dest.writeInt(if (udpOverTcp) 1 else 0)
         dest.writeString(privateKey)
     }
 
