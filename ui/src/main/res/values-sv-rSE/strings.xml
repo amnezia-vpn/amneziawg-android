@@ -226,7 +226,7 @@
     <string name="tunnel_dns_failure">Det går inte att lösa DNS-värdnamn: ”%s”</string>
     <string name="tunnel_rename_error">Kan inte byta namn på tunnel: %s</string>
     <string name="tunnel_rename_success">Lyckades döpa om tunnel till “%s”</string>
-    <string name="type_name_go_userspace">Användarutrymme för Go</string>
+    <string name="type_name_rust_userspace">Användarutrymme för Rust</string>
     <string name="type_name_kernel_module">Kärnmodul</string>
     <string name="unknown_error">Okänt fel</string>
     <string name="version_summary">%1$s bakstycke %2$s</string>

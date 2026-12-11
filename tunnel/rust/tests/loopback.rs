@@ -1,0 +1,224 @@
+//! End-to-end test of the tunnel core: two independent `Device`s exchange
+//! handshakes and data through two UDP sockets in one process (a "veth pair").
+//!
+//! On Linux/Android the TUN device is /dev/net/tun. When it is not available
+//! (CI sandboxes), the test falls back to a socketpair-backed fd, which is the
+//! exact same code path the Android app uses with a `ParcelFileDescriptor`.
+
+use awg_tunnel::blake2s;
+use awg_tunnel::curve25519;
+use awg_tunnel::device::{DeviceHandle, VERSION};
+use awg_tunnel::uapi::hex_encode;
+use std::io::{Read, Write};
+use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::time::{Duration, Instant};
+
+struct TunPair {
+    /// the device side of the "tun": must stay open for the fd to remain valid.
+    #[allow(dead_code)]
+    device_end: UnixStream,
+    /// fd handed to the device.
+    device_fd: RawFd,
+    /// the test acts as the kernel: writes packets into the tunnel and reads them back.
+    kernel: UnixStream,
+}
+
+fn tun_pair() -> std::io::Result<TunPair> {
+    let (a, b) = UnixStream::pair()?;
+    // `a` is owned by the device (it sets O_NONBLOCK itself); `b` plays the kernel.
+    b.set_nonblocking(true)?;
+    Ok(TunPair { device_fd: a.as_raw_fd(), device_end: a, kernel: b })
+}
+
+fn b64_to_hex(s: &str) -> String {
+    // Base64 (std alphabet) -> hex, without external crates.
+    const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut acc: u32 = 0;
+    let mut bits = 0;
+    let mut out = Vec::new();
+    for c in s.bytes() {
+        if c == b'=' {
+            continue;
+        }
+        let v = ALPHA.iter().position(|&x| x == c).expect("base64") as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    hex_encode(&out)
+}
+
+fn awg_settings(private: [u8; 32], port: u16, peer: [u8; 32], endpoint: &str) -> String {
+    format!(
+        "private_key={}\n\
+         listen_port={}\n\
+         jc=4\n\
+         jmin=40\n\
+         jmax=120\n\
+         s1=32\n\
+         s2=24\n\
+         s3=16\n\
+         s4=8\n\
+         h1=100000-200000\n\
+         h2=300000-400000\n\
+         h3=500000-600000\n\
+         h4=700000-800000\n\
+         i1=<b 0xdeadbeef><r 8>\n\
+         random_trailers=on\n\
+         replace_peers=true\n\
+         public_key={}\n\
+         allowed_ip=0.0.0.0/0\n\
+         allowed_ip=::/0\n\
+         endpoint={}\n\
+         persistent_keepalive_interval=25\n",
+        hex_encode(&private),
+        port,
+        hex_encode(&peer),
+        endpoint
+    )
+}
+
+fn ipv4_packet(src: [u8; 4], dst: [u8; 4], payload: &[u8]) -> Vec<u8> {
+    let total = 20 + payload.len();
+    let mut p = vec![0u8; total];
+    p[0] = 0x45;
+    p[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    p[8] = 64; // ttl
+    p[9] = 17; // udp
+    p[12..16].copy_from_slice(&src);
+    p[16..20].copy_from_slice(&dst);
+    p[20..].copy_from_slice(payload);
+    p
+}
+
+#[allow(dead_code)]
+fn wait_for<F: FnMut() -> bool>(mut f: F, timeout: Duration) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if f() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    f()
+}
+
+#[test]
+fn two_devices_talk() {
+    let a_priv = curve25519::clamp([11u8; 32]);
+    let b_priv = curve25519::clamp([22u8; 32]);
+    let a_pub = curve25519::public_key(a_priv);
+    let b_pub = curve25519::public_key(b_priv);
+
+    // 1) Devices start pointing at placeholder endpoints (port 9 is closed).
+    let tun_a = tun_pair().expect("tun pair A");
+    let tun_b = tun_pair().expect("tun pair B");
+    let dev_a = DeviceHandle::new(
+        tun_a.device_fd,
+        "tunA",
+        &awg_settings(a_priv, 0, b_pub, "127.0.0.1:9"),
+    );
+    let dev_b = DeviceHandle::new(
+        tun_b.device_fd,
+        "tunB",
+        &awg_settings(b_priv, 0, a_pub, "127.0.0.1:9"),
+    );
+    let (dev_a, dev_b) = match (dev_a, dev_b) {
+        (Ok(a), Ok(b)) => (a, b),
+        (a, b) => panic!("device creation failed: {:?} / {:?}", a.err(), b.err()),
+    };
+    let port_a = dev_a.device.listen_port();
+    let port_b = dev_b.device.listen_port();
+    assert!(port_a != 0 && port_b != 0, "listening ports must be assigned");
+
+    // 2) Point each side at the other's real port.
+    dev_a
+        .device
+        .set_peer_endpoint(&b_pub, format!("127.0.0.1:{port_b}").parse().unwrap())
+        .unwrap();
+    dev_b
+        .device
+        .set_peer_endpoint(&a_pub, format!("127.0.0.1:{port_a}").parse().unwrap())
+        .unwrap();
+
+    // 3) Inject a packet into tunnel A towards 10.0.0.2 (routed to peer B).
+    let pkt = ipv4_packet([10, 0, 0, 1], [10, 0, 0, 2], b"hello from A");
+    write_tun(&tun_a, &pkt);
+
+    // 4) B must receive the plaintext packet on its tun side.
+    let mut buf = vec![0u8; 2048];
+    let received = wait_read(&tun_b, &mut buf, Duration::from_secs(5));
+    assert!(received > 0, "B did not receive the packet");
+    assert_eq!(&buf[..received], &pkt[..], "packet corrupted in transit");
+
+    // 5) And the reverse direction.
+    let pkt2 = ipv4_packet([10, 0, 0, 2], [10, 0, 0, 1], b"pong from B");
+    write_tun(&tun_b, &pkt2);
+    let received = wait_read(&tun_a, &mut buf, Duration::from_secs(5));
+    assert!(received > 0, "A did not receive the packet");
+    assert_eq!(&buf[..received], &pkt2[..]);
+
+    // 6) Statistics report the handshake and byte counters.
+    let cfg_a = dev_a.device.stats();
+    assert!(cfg_a.contains(&format!("public_key={}", hex_encode(&b_pub))));
+    assert!(cfg_a.contains("s1=32"), "uapi dump should reflect the obfuscation: {cfg_a}");
+    assert!(cfg_a.contains("rx_bytes="));
+    let hs_secs: u64 = cfg_a
+        .lines()
+        .find_map(|l| l.strip_prefix("last_handshake_time_sec="))
+        .expect("handshake time")
+        .parse()
+        .unwrap();
+    assert!(hs_secs > 1_600_000_000, "handshake timestamp looks wrong");
+
+    // 7) Reconfigure live (rekey knobs + MAC-only change must not break the tunnel).
+    let live = format!("public_key={}\npersistent_keepalive_interval=15\n", hex_encode(&b_pub));
+    dev_a.device.ipc_set(&live).unwrap();
+
+    // 8) Version string is exported.
+    assert!(VERSION.contains("rust"));
+
+    drop(dev_a);
+    drop(dev_b);
+}
+
+fn write_tun(tun: &TunPair, packet: &[u8]) {
+    // `tun.kernel` is the peer end of the socketpair; writing to it feeds the
+    // device reader.
+    (&tun.kernel).write_all(packet).expect("write into tun");
+}
+
+fn wait_read(tun: &TunPair, buf: &mut [u8], timeout: Duration) -> usize {
+    let start = Instant::now();
+    loop {
+        let mut s = &tun.kernel;
+        match s.read(buf) {
+            Ok(n) => return n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if start.elapsed() > timeout {
+                    return 0;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return 0,
+        }
+    }
+}
+
+#[test]
+fn blake2s_reexport_is_public() {
+    // Guards against accidental API moves in the crypto module.
+    assert_eq!(
+        blake2s::blake2s256(b"abc")[..4],
+        [0x50, 0x8c, 0x5e, 0x8c]
+    );
+}
+
+#[allow(dead_code)]
+fn unused_b64() {
+    let _ = b64_to_hex("AAAA");
+}

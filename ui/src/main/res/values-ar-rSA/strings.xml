@@ -278,7 +278,7 @@
     <string name="tunnel_dns_failure">غير قادر على حل اسم مضيف نظام أسماء النطاقات (DNS hostname): \"%s\"</string>
     <string name="tunnel_rename_error">غير قادر على إعادة تسمية النفق: %s</string>
     <string name="tunnel_rename_success">تمت إعادة تسمية النفق بنجاح إلى \"%s\"</string>
-    <string name="type_name_go_userspace">انتقل مساحة المستخدمين</string>
+    <string name="type_name_rust_userspace">انتقل مساحة المستخدمين</string>
     <string name="type_name_kernel_module">وحدة النواة</string>
     <string name="unknown_error">خطأ غير معروف</string>
     <string name="version_summary">%1$s خلفية %2$s</string>
