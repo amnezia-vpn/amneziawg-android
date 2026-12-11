@@ -561,17 +561,26 @@ impl Device {
         self.inner.cfg.read().unwrap().listen_port
     }
 
-    /// UAPI-style `public_key=...` + `endpoint=...` update for one existing peer
-    /// (used by the native host/CLI and tests; the app configures via `ipc_set`).
+    /// Pin the endpoint of an existing peer (native host/CLI and tests; the app
+    /// configures peers purely through the UAPI `ipc_set` path).
+    ///
+    /// Roaming stays enabled, like amneziawg-go: once authenticated packets
+    /// arrive from a new address the endpoint follows them.
     pub fn set_peer_endpoint(&self, peer_pk: &PublicKey, endpoint: SocketAddr) -> Result<(), String> {
         let peer = self
             .inner
             .peer_by_key(peer_pk)
             .ok_or_else(|| "unknown peer".to_string())?;
-        let mut ep = peer.endpoint.write().unwrap();
-        ep.addr = Some(endpoint);
-        ep.disable_roaming = true;
+        if peer.endpoint().is_none() {
+            peer.timers.lock().unwrap().last_sent_any = Some(Instant::now());
+        }
+        peer.endpoint.write().unwrap().addr = Some(endpoint);
         Ok(())
+    }
+
+    /// The endpoint currently used for a peer (test/diagnostic helper).
+    pub fn peer_endpoint(&self, peer_pk: &PublicKey) -> Option<SocketAddr> {
+        self.inner.peer_by_key(peer_pk).and_then(|p| p.endpoint())
     }
 
     // -- configuration ------------------------------------------------------

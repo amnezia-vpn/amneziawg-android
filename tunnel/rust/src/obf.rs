@@ -108,10 +108,11 @@ impl Obf {
         }
     }
 
-    pub fn deobfuscated_len(&self, _src_len: usize) -> usize {
+    pub fn deobfuscated_len(&self, src_len: usize) -> usize {
         match self {
-            Obf::Data => _src_len,
-            Obf::DataString => _src_len * 3 / 4,
+            Obf::Data => src_len,
+            // `base64.RawStdEncoding`: n bytes decode to floor(n * 3 / 4).
+            Obf::DataString => src_len * 3 / 4,
             _ => 0,
         }
     }
@@ -161,7 +162,12 @@ impl Obf {
                 dst[..n].copy_from_slice(&src[..n]);
                 true
             }
-            Obf::DataString => base64_decode_raw(src, dst).is_some(),
+            // Go's decoder ignores the error and always reports success, so
+            // malformed base64 is not a reason to drop the packet.
+            Obf::DataString => {
+                let _ = base64_decode_raw(src, dst);
+                true
+            }
             _ => true,
         }
     }
