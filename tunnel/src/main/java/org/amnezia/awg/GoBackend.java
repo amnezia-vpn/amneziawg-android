@@ -14,6 +14,15 @@ public class GoBackend {
 
     public static native int awgGetSocketV4(int handle);
 
+    /**
+     * Binds the device sockets to the given fwmark ({@code SO_MARK}) instead of calling
+     * {@code VpnService.protect()}. Returns 0 on success.
+     */
+    public static native int awgProtect(int handle, int mark);
+
+    /** The UDP port the device is listening on, or -1 when it is not bound. */
+    public static native int awgGetListenPort(int handle);
+
     public static native int awgGetSocketV6(int handle);
 
     public static native void awgTurnOff(int handle);
