@@ -6,6 +6,7 @@
 //! callback, matching the Go `runningLock` dance.
 
 use crate::peer::Peer;
+use crate::types::AtomicUintRange;
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,16 @@ pub struct Timer {
 }
 
 pub type ExpirationFn = fn(&Arc<Peer>, Duration);
+
+/// `device.timings struct { rekeyAfterTimeSec; rekeyTimeoutSec; rejectAfterTimeSec; keepaliveTimeoutSec; maxHandshakeAttemps AtomicUintRange }`
+#[derive(Default)]
+pub struct Timings {
+    pub rekey_after_time_sec: AtomicUintRange,
+    pub rekey_timeout_sec: AtomicUintRange,
+    pub reject_after_time_sec: AtomicUintRange,
+    pub keepalive_timeout_sec: AtomicUintRange,
+    pub max_handshake_attemps: AtomicUintRange,
+}
 
 pub struct TimerHandle {
     pub timer: Arc<Timer>,
@@ -152,7 +163,7 @@ pub fn expired_retransmit_handshake(peer: &Arc<Peer>, d: Duration) {
         if peer.timers_active() {
             peer.timers.send_keepalive.del();
         }
-        peer.flush_staged_packets();
+        crate::send::flush_staged_packets(&peer.arc_for_timers());
         if peer.timers_active() && !peer.timers.zero_key_material.is_pending() {
             peer.timers.zero_key_material.mod_(peer.device().keychain_expire_time() * 3);
         }
@@ -165,13 +176,13 @@ pub fn expired_retransmit_handshake(peer: &Arc<Peer>, d: Duration) {
             peer.handshake_attempts() + 1
         ));
         peer.mark_endpoint_src_for_clearing();
-        peer.send_handshake_initiation(true);
+        let _ = crate::send::send_handshake_initiation(&peer.arc_for_timers(), true);
     }
 }
 
 /// `expiredSendKeepalive(peer, d)`
 pub fn expired_send_keepalive(peer: &Arc<Peer>, _d: Duration) {
-    peer.send_keepalive();
+    crate::send::send_keepalive(&peer.arc_for_timers());
     if peer.need_another_keepalive() {
         peer.set_need_another_keepalive(false);
         if peer.timers_active() {
@@ -189,7 +200,7 @@ pub fn expired_new_handshake(peer: &Arc<Peer>, d: Duration) {
         d.as_secs()
     ));
     peer.mark_endpoint_src_for_clearing();
-    peer.send_handshake_initiation(false);
+    let _ = crate::send::send_handshake_initiation(&peer.arc_for_timers(), false);
 }
 
 /// `expiredZeroKeyMaterial(peer, d)`
@@ -205,6 +216,6 @@ pub fn expired_zero_key_material(peer: &Arc<Peer>, d: Duration) {
 /// `expiredPersistentKeepalive(peer, d)`
 pub fn expired_persistent_keepalive(peer: &Arc<Peer>, _d: Duration) {
     if !peer.persistent_keepalive_interval.load().is_zero() {
-        peer.send_keepalive();
+        crate::send::send_keepalive(&peer.arc_for_timers());
     }
 }

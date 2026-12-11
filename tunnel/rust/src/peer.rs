@@ -5,10 +5,11 @@
 //! every method that needs the device upgrades the weak pointer first, exactly
 //! where the Go code reads `peer.device`.
 
-use crate::constants::{DEFAULT_UDP_WINDOW, MAX_PEERS};
+use crate::constants::DEFAULT_UDP_WINDOW;
 use crate::cookie::CookieGenerator;
 use crate::keypair::{Keypair, Keypairs};
 use crate::noise_proto::Handshake;
+use crate::queue::Channel;
 use crate::timers::{Timer, *};
 use crate::types::{AtomicUintRange, NoisePublicKey};
 use std::net::SocketAddr;
@@ -72,54 +73,71 @@ impl StagedQueue {
 pub struct Peer {
     pub is_running: AtomicBool,
     pub keypairs: Mutex<Keypairs>,
-    pub handshake: Mutex<Handshake>,
+    pub handshake: Arc<Mutex<Handshake>>,
     pub device: Weak<crate::device::Device>,
+    /// `peer.txBytes` / `peer.rxBytes`
     pub tx_bytes: AtomicU64,
     pub rx_bytes: AtomicU64,
+    /// `peer.lastHandshakeNano`
     pub last_handshake_nano: AtomicI64,
 
+    /// `peer.endpoint`
     pub endpoint: Mutex<PeerEndpoint>,
 
+    /// `peer.timers`
     pub timers: PeerTimers,
 
+    /// `peer.queue.staged` / `peer.queue.outbound` / `peer.queue.inbound`
     pub staged: StagedQueue,
-    pub outbound: Mutex<std::collections::VecDeque<crate::device::QueueOutboundElementsContainer>>,
-    pub inbound: Mutex<std::collections::VecDeque<crate::device::QueueInboundElementsContainer>>,
+    pub outbound: Channel<Option<crate::device::QueueOutboundElementsContainer>>,
+    pub inbound: Channel<Option<crate::device::QueueInboundElementsContainer>>,
 
     pub cookie_generator: CookieGenerator,
     pub persistent_keepalive_interval: AtomicUintRange,
     pub udp_window: AtomicU32,
 
+    /// `peer.state` mutex protecting Start/Stop, plus `peer.stopping`.
+    pub state: Mutex<()>,
+    pub stopping: crate::queue::WaitGroup,
+
+    /// Identity: `pk` and the id used by `allowedips`.
+    pub public_key: NoisePublicKey,
+    pub id: u64,
+
     /// Rust-only: `Weak<Peer>` for the timer callbacks (`self_weak`).
     pub self_weak: Mutex<Option<Weak<Peer>>>,
 }
 
-impl Default for Peer {
-    fn default() -> Self {
+impl Peer {
+    /// `device.NewPeer(pk)` — the peer is created by the device, which owns the
+    /// `Arc`; all queue sizes come from `queueconstants_android.go`.
+    pub fn new(device: Weak<crate::device::Device>, public_key: NoisePublicKey, id: u64) -> Peer {
+        let cookie_generator = CookieGenerator::default();
+        cookie_generator.init(&public_key);
         Peer {
             is_running: AtomicBool::new(false),
             keypairs: Mutex::new(Keypairs::default()),
-            handshake: Mutex::new(Handshake::new()),
-            device: Weak::new(),
+            handshake: Arc::new(Mutex::new(Handshake::new())),
+            device,
             tx_bytes: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
             last_handshake_nano: AtomicI64::new(0),
             endpoint: Mutex::new(PeerEndpoint { val: None, clear_src_on_tx: false, disable_roaming: false }),
             timers: PeerTimers::default(),
             staged: StagedQueue::new(crate::queue::QUEUE_STAGED_SIZE),
-            outbound: Mutex::new(std::collections::VecDeque::new()),
-            inbound: Mutex::new(std::collections::VecDeque::new()),
-            cookie_generator: CookieGenerator::default(),
+            outbound: Channel::new(crate::queue::QUEUE_OUTBOUND_SIZE),
+            inbound: Channel::new(crate::queue::QUEUE_INBOUND_SIZE),
+            cookie_generator,
             persistent_keepalive_interval: AtomicUintRange::default(),
             udp_window: AtomicU32::new(DEFAULT_UDP_WINDOW),
+            state: Mutex::new(()),
+            stopping: crate::queue::WaitGroup::new(),
+            public_key,
+            id,
             self_weak: Mutex::new(None),
         }
     }
-}
 
-impl Peer {
-    /// The Go code reads `peer.device` freely; after `Stop()` the strong
-    /// reference is gone, so callers must tolerate a missing upgrade.
     pub fn device(&self) -> Arc<crate::device::Device> {
         self.device.upgrade().expect("peer used after device was dropped")
     }
@@ -128,11 +146,88 @@ impl Peer {
         self.device.upgrade()
     }
 
+    /// Upgrade helper used by the timer callbacks (`timers.go` passes `peer`).
+    pub fn arc_for_timers(&self) -> Arc<Peer> {
+        self.arc()
+    }
+
+    pub fn arc(&self) -> Arc<Peer> {
+        self.self_weak.lock().unwrap().as_ref().expect("peer weak not set").upgrade().expect("peer dropped")
+    }
+
     /// `func (peer *Peer) String()` — `peer(abcd…wxyz)` from the remote key.
     pub fn name(&self) -> String {
         let src = self.handshake.lock().unwrap().remote_static.0;
         let b64 = crate::uapi::base64_encode(&src);
         format!("peer({}…{})", &b64[..4], &b64[39..43])
+    }
+
+    // -- packet queues (send.go / receive.go entry points) -----------------
+
+    pub fn send_keepalive(&self) {
+        crate::send::send_keepalive(&self.arc());
+    }
+
+    pub fn send_handshake_initiation(&self, is_retry: bool) {
+        let _ = crate::send::send_handshake_initiation(&self.arc(), is_retry);
+    }
+
+    pub fn send_handshake_response(&self) {
+        let device = self.device();
+        let _ = crate::send::send_handshake_response(&device, &self.arc());
+    }
+
+    pub fn stage_packets(&self, c: crate::device::QueueOutboundElementsContainer) {
+        crate::send::stage_packets(&self.arc(), c);
+    }
+
+    pub fn send_staged_packets(&self) {
+        crate::send::send_staged_packets(&self.arc());
+    }
+
+    pub fn flush_staged_packets(&self) {
+        crate::send::flush_staged_packets(&self.arc());
+    }
+
+    /// `func (peer *Peer) randomTrailer(packetSize int) int`
+    pub fn random_trailer(&self, packet_size: usize) -> usize {
+        let device = self.device();
+        if !device.random_trailers.load(Ordering::Relaxed) {
+            return 0;
+        }
+        let udp_window = self.udp_window.load(Ordering::Relaxed) as usize;
+        if udp_window < packet_size {
+            return 0;
+        }
+        crate::rand::u32() as usize % (udp_window - packet_size)
+    }
+
+    /// `func (peer *Peer) SendBuffers(buffers [][]byte) error`
+    pub fn send_buffers(&self, buffers: &[&[u8]]) -> Result<(), String> {
+        let device = self.device();
+        if device.is_closed() {
+            return Ok(());
+        }
+        let endpoint = {
+            let mut ep = self.endpoint.lock().unwrap();
+            let val = match ep.val {
+                Some(v) => v,
+                None => return Err("no known endpoint for peer".into()),
+            };
+            ep.clear_src_on_tx = false;
+            val
+        };
+        {
+            let guard = device.net.bind.read().unwrap();
+            let bind = guard.as_ref().ok_or("no bind")?;
+            let mut total = 0u64;
+            for b in buffers {
+                bind.send(b, endpoint).map_err(|e| e.to_string())?;
+                total += b.len() as u64;
+            }
+            self.tx_bytes.fetch_add(total, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     // -- endpoint ---------------------------------------------------------
@@ -157,6 +252,73 @@ impl Peer {
             return;
         }
         ep.clear_src_on_tx = true;
+    }
+
+    // -- lifecycle --------------------------------------------------------
+
+    /// `(peer *Peer) Start()`
+    pub fn start(&self) {
+        let device = match self.try_device() {
+            Some(d) => d,
+            None => return,
+        };
+        if device.is_closed() {
+            return;
+        }
+        let _state = self.state.lock().unwrap();
+        if self.is_running.load(Ordering::Relaxed) {
+            return;
+        }
+        device.log_verbosef(&format!("{} - Starting", self.name()));
+
+        self.stopping.wait();
+        self.stopping.add(2);
+
+        {
+            let mut hs = self.handshake.lock().unwrap();
+            hs.last_sent_handshake = Some(Instant::now() - (device.rekey_min_timeout() + Duration::from_secs(1)));
+        }
+
+        self.timers_start();
+
+        // Drain anything the previous run left behind.
+        crate::receive::flush_inbound_queue(&device, &self.arc());
+        crate::send::flush_outbound_queue(&device, &self.arc());
+
+        let peer = self.arc();
+        let dev = device.clone();
+        let p = peer.clone();
+        if let Ok(h) = std::thread::Builder::new().name("awg-sender".into()).spawn(move || {
+            crate::send::routine_sequential_sender(p);
+        }) {
+            let _ = h;
+        }
+        let p = peer.clone();
+        let dev2 = dev.clone();
+        if let Ok(h) = std::thread::Builder::new().name("awg-receiver".into()).spawn(move || {
+            crate::receive::routine_sequential_receiver(dev2, p);
+        }) {
+            let _ = h;
+        }
+
+        self.is_running.store(true, Ordering::Relaxed);
+    }
+
+    /// `(peer *Peer) Stop()`
+    pub fn stop(&self) {
+        let _state = self.state.lock().unwrap();
+        if !self.is_running.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        if let Some(device) = self.try_device() {
+            device.log_verbosef(&format!("{} - Stopping", self.name()));
+        }
+        self.timers_stop();
+        // Signal RoutineSequentialSender / RoutineSequentialReceiver to exit.
+        self.inbound.send(None);
+        self.outbound.send(None);
+        self.stopping.wait();
+        self.zero_and_flush_all();
     }
 
     // -- key material -----------------------------------------------------
@@ -191,7 +353,7 @@ impl Peer {
     }
 
     /// `(peer *Peer) ExpireCurrentKeypairs()`
-    pub fn expire_current_keypairs(&self, rekey_min_timeout: Duration) {
+    pub fn expire_current_keypairs(&self) {
         let device = match self.try_device() {
             Some(d) => d,
             None => return,
@@ -200,7 +362,7 @@ impl Peer {
             let mut hs = self.handshake.lock().unwrap();
             device.index_table.delete(hs.local_index);
             hs.clear();
-            hs.last_sent_handshake = Some(Instant::now() - (rekey_min_timeout + Duration::from_secs(1)));
+            hs.last_sent_handshake = Some(Instant::now() - (device.rekey_min_timeout() + Duration::from_secs(1)));
         }
         let kp = self.keypairs.lock().unwrap();
         if let Some(cur) = &kp.current {
@@ -209,6 +371,29 @@ impl Peer {
         if let Some(next) = &kp.next {
             next.send_nonce.store(crate::constants::REJECT_AFTER_MESSAGES, Ordering::Relaxed);
         }
+    }
+
+    /// `(peer *Peer) BeginSymmetricSession()` — implemented on `Device`.
+    pub fn begin_symmetric_session(&self) -> Result<(), String> {
+        self.device().begin_symmetric_session(&self.arc())
+    }
+
+    /// `(peer *Peer) ReceivedWithKeypair(receivedKeypair) bool`
+    pub fn received_with_keypair(&self, received: &Arc<Keypair>) -> bool {
+        let mut kp = self.keypairs.lock().unwrap();
+        match &kp.next {
+            Some(next) if Arc::ptr_eq(next, received) => {}
+            _ => return false,
+        }
+        let old = kp.previous.take();
+        kp.previous = kp.current.take();
+        kp.current = kp.next.take();
+        if let Some(device) = self.try_device() {
+            if let Some(o) = old {
+                device.delete_keypair(&o);
+            }
+        }
+        true
     }
 
     // -- timers ----------------------------------------------------------
@@ -230,7 +415,9 @@ impl Peer {
 
     pub fn timers_start(&self) {
         self.timers.handshake_attempts.store(0, Ordering::Relaxed);
-        self.timers.max_handshake_attempts.store(self.device().max_handshake_attemps(), Ordering::Relaxed);
+        if let Some(d) = self.try_device() {
+            self.timers.max_handshake_attempts.store(d.max_handshake_attemps(), Ordering::Relaxed);
+        }
         self.timers.sent_last_minute_handshake.store(false, Ordering::Relaxed);
         self.timers.need_another_keepalive.store(false, Ordering::Relaxed);
     }
@@ -290,7 +477,9 @@ impl Peer {
             self.timers.retransmit_handshake.del();
         }
         self.timers.handshake_attempts.store(0, Ordering::Relaxed);
-        self.timers.max_handshake_attempts.store(self.device().max_handshake_attemps(), Ordering::Relaxed);
+        if let Some(d) = self.try_device() {
+            self.timers.max_handshake_attempts.store(d.max_handshake_attemps(), Ordering::Relaxed);
+        }
         self.timers.sent_last_minute_handshake.store(false, Ordering::Relaxed);
         self.last_handshake_nano.store(now_unix_nanos(), Ordering::Relaxed);
     }
@@ -298,7 +487,9 @@ impl Peer {
     /// `timersSessionDerived()`
     pub fn timers_session_derived(&self) {
         if self.timers_active() {
-            self.timers.zero_key_material.mod_(self.device().keychain_expire_time() * 3);
+            if let Some(d) = self.try_device() {
+                self.timers.zero_key_material.mod_(d.keychain_expire_time() * 3);
+            }
         }
     }
 
@@ -360,8 +551,19 @@ impl Peer {
     }
 
     pub fn weak(&self) -> Weak<Peer> {
-        // Set by `Device::new_peer` through `Arc::downgrade`.
-        self.self_weak.lock().unwrap().clone().unwrap()
+        self.self_weak.lock().unwrap().clone().expect("peer weak not set")
+    }
+
+    /// `timestamps` for `ipc_get`.
+    pub fn last_handshake_secs(&self) -> (i64, i64) {
+        let nano = self.last_handshake_nano.load(Ordering::Relaxed);
+        (nano / 1_000_000_000, nano % 1_000_000_000)
+    }
+}
+
+impl core::fmt::Display for Peer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.name())
     }
 }
 
@@ -370,9 +572,3 @@ pub fn now_unix_nanos() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i64).unwrap_or(0)
 }
-
-/// `MaxPeers` re-export for `Device::new_peer` error text.
-pub const ERR_TOO_MANY_PEERS: &str = "too many peers";
-pub const MAX_PEERS_LIMIT: usize = MAX_PEERS;
-/// Placeholder so `Keypair` is referenced from this module (used by `device`).
-pub type PeerKeypair = Keypair;

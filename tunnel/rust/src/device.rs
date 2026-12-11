@@ -1,339 +1,792 @@
-//! The tunnel device: peers, key rotation, timers, packet processing and the
-//! UAPI configuration surface. This is the Rust equivalent of `device/device.go`,
-//! `send.go`, `receive.go`, `timers.go` and `peer.go` from amneziawg-go.
+//! Port of `device/device.go` (with the queue plumbing from `channels.go` and
+//! `pools.go`). Every field of the Go `Device` struct has a counterpart here,
+//! and the routines are spawned in `Device::new` exactly like `NewDevice`.
 //!
-//! Threading model (much simpler than the Go pool-based one, but equivalent in
-//! behaviour):
-//! * one thread reads the TUN fd and sends encrypted packets inline,
-//! * one thread per UDP socket receives datagrams, decodes/decrypts and writes to TUN,
-//! * one timer thread drives retransmissions, keepalives and key expiry.
+//! The one structural difference is dictated by Rust: `Peer` holds a `Weak`
+//! reference back to the device instead of a raw pointer, and the queues hold
+//! `Arc`s so the worker threads can be `'static`.
 
 use crate::allowedips::AllowedIps;
 use crate::bind::{Bind, UdpSock};
-use crate::chacha::{aead_open, aead_seal, ChaCha20Keystream};
-use crate::noise::{
-    determine_packet_type, CookieChecker, Handshake, Obfuscation, PublicKey, UintRange,
-    COOKIE_REPLY_LEN, INITIATION_LEN, MAX_CONTENT, MSG_COOKIE_REPLY,
-    MSG_INITIATION, MSG_RESPONSE, MSG_TRANSPORT, RESPONSE_LEN, TRANSPORT_HEADER_LEN,
+use crate::constants::*;
+use crate::cookie::CookieChecker;
+use crate::index_table::IndexTable;
+use crate::keypair::Keypair;
+use crate::noise_proto::{
+    HeaderKind, HandshakeDevice, MESSAGE_COOKIE_REPLY_TYPE, MESSAGE_INITIATION_TYPE, MESSAGE_RESPONSE_TYPE,
+    MESSAGE_TRANSPORT_TYPE,
 };
-use crate::obf::random_bytes;
-use crate::rand;
-use crate::replay::ReplayFilter;
+use crate::types::NoisePublicKey as Npk;
+use crate::obf::ObfChain;
+use crate::peer::Peer;
+use crate::queue::{
+    Channel, MessageBuffer, WaitPool, PREALLOCATED_BUFFERS_PER_POOL, QUEUE_HANDSHAKE_SIZE, QUEUE_INBOUND_SIZE,
+    QUEUE_OUTBOUND_SIZE,
+};
+use crate::timers::Timings;
 use crate::tun::TunDevice;
-use crate::uapi::{self, IpAddr, PeerConfig};
-use std::collections::{HashMap, VecDeque};
-use std::net::SocketAddr;
+use crate::types::*;
+use crate::uapi;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::io::RawFd;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::thread::JoinHandle;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 pub const VERSION: &str = "3.1.4-rust";
 
-pub const REKEY_AFTER_MESSAGES: u64 = 1 << 60;
-pub const REJECT_AFTER_MESSAGES: u64 = u64::MAX - (1 << 13) - 1;
-pub const REKEY_AFTER_TIME: Duration = Duration::from_secs(120);
-pub const REKEY_ATTEMPT_TIME: Duration = Duration::from_secs(90);
-pub const REKEY_TIMEOUT: Duration = Duration::from_secs(5);
-pub const REKEY_TIMEOUT_JITTER_MS: u32 = 334;
-pub const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
-pub const REJECT_AFTER_TIME: Duration = Duration::from_secs(180);
-pub const PADDING_MULTIPLE: usize = 16;
-pub const DEFAULT_UDP_WINDOW: usize = 500;
-pub const MAX_TIMER_HANDSHAKES: u32 = (REKEY_ATTEMPT_TIME.as_secs() / REKEY_TIMEOUT.as_secs()) as u32;
-
 // ---------------------------------------------------------------------------
-// Keypairs
+// Queues of elements (types from send.go / receive.go)
 // ---------------------------------------------------------------------------
 
-pub struct Keypair {
-    pub send: [u8; 32],
-    pub receive: [u8; 32],
-    pub send_nonce: AtomicU64,
-    pub replay: Mutex<ReplayFilter>,
-    pub created: Instant,
-    pub local_index: u32,
-    pub remote_index: u32,
-    pub is_initiator: bool,
+/// `sync.Mutex` semantics of `QueueOutboundElementsContainer` / `QueueInbound-
+/// ElementsContainer`.
+///
+/// Go pushes the container into the worker queue *locked* and the worker
+/// `Unlock()`s it, which is how the encrypted batch is handed to
+/// `RoutineSequentialSender`. `std::sync::MutexGuard` cannot travel between
+/// threads, so the "locked until the worker releases it" contract is modelled by
+/// this gate; the elements themselves live behind a separate mutex.
+pub struct ReadyGate {
+    ready: Mutex<bool>,
+    cv: std::sync::Condvar,
 }
 
-impl Keypair {
-    pub fn expired(&self) -> bool {
-        self.created.elapsed() >= REJECT_AFTER_TIME
-    }
-}
-
-#[derive(Default)]
-pub struct Keypairs {
-    pub current: Option<Arc<Keypair>>,
-    pub previous: Option<Arc<Keypair>>,
-    pub next: Option<Arc<Keypair>>,
-}
-
-impl Keypairs {
-    pub fn current(&self) -> Option<Arc<Keypair>> {
-        self.current.clone()
-    }
-
-    /// Rotate in a freshly derived keypair (the caller holds the write lock).
-    pub fn install(&mut self, keypair: Arc<Keypair>) -> Vec<Arc<Keypair>> {
-        let mut dropped = Vec::new();
-        if keypair.is_initiator {
-            // Same ordering as amneziawg-go's BeginSymmetricSession().
-            if let Some(next) = self.next.take() {
-                if let Some(prev) = self.previous.replace(next) {
-                    dropped.push(prev);
-                }
-                if let Some(cur) = self.current.take() {
-                    dropped.push(cur);
-                }
-            } else if let Some(cur) = self.current.take() {
-                if let Some(prev) = self.previous.replace(cur) {
-                    dropped.push(prev);
-                }
-            }
-            self.current = Some(keypair);
-        } else {
-            if let Some(next) = self.next.replace(keypair) {
-                dropped.push(next);
-            }
-            if let Some(prev) = self.previous.take() {
-                dropped.push(prev);
-            }
-        }
-        dropped
-    }
-
-    /// Responder side: move `next` (validated by the first authenticated packet) to `current`.
-    pub fn promote_next(&mut self, expected: &Arc<Keypair>) -> Option<Arc<Keypair>> {
-        if !self.next.as_ref().map(|n| Arc::ptr_eq(n, expected)).unwrap_or(false) {
-            return None;
-        }
-        let old = self.previous.replace(self.current.take()?);
-        self.current = self.next.take();
-        old
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Peers
-// ---------------------------------------------------------------------------
-
-#[derive(Default)]
-pub struct EndpointState {
-    pub addr: Option<SocketAddr>,
-    pub disable_roaming: bool,
-}
-
-#[derive(Default)]
-pub struct PeerTimers {
-    pub handshake_attempts: u32,
-    pub max_handshake_attempts: u32,
-    pub retransmit_at: Option<Instant>,
-    pub keepalive_deadline: Option<Instant>,
-    pub persistent_keepalive_next: Option<Instant>,
-    pub last_sent_any: Option<Instant>,
-    pub data_sent_since_handshake: bool,
-}
-
-pub struct Peer {
-    pub id: u64,
-    pub public_key: PublicKey,
-    pub handshake: Mutex<Handshake>,
-    pub keypairs: RwLock<Keypairs>,
-    pub endpoint: RwLock<EndpointState>,
-    pub persistent_keepalive: RwLock<UintRange>,
-    pub tx_bytes: AtomicU64,
-    pub rx_bytes: AtomicU64,
-    pub last_handshake_ns: AtomicI64,
-    pub staged: Mutex<VecDeque<Vec<u8>>>,
-    pub udp_window: AtomicU32,
-    pub timers: Mutex<PeerTimers>,
-}
-
-impl Peer {
-    fn new(id: u64, public_key: PublicKey, _obf: &Obfuscation) -> Arc<Peer> {
-        Arc::new(Peer {
-            id,
-            public_key,
-            handshake: Mutex::new(Handshake::new(public_key)),
-            keypairs: RwLock::new(Keypairs::default()),
-            endpoint: RwLock::new(EndpointState::default()),
-            persistent_keepalive: RwLock::new(UintRange::default()),
-            tx_bytes: AtomicU64::new(0),
-            rx_bytes: AtomicU64::new(0),
-            last_handshake_ns: AtomicI64::new(0),
-            staged: Mutex::new(VecDeque::new()),
-            udp_window: AtomicU32::new(DEFAULT_UDP_WINDOW as u32),
-            timers: Mutex::new(PeerTimers {
-                max_handshake_attempts: MAX_TIMER_HANDSHAKES,
-                ..Default::default()
-            }),
-        })
-    }
-
-    pub fn endpoint(&self) -> Option<SocketAddr> {
-        self.endpoint.read().unwrap().addr
-    }
-
-    fn set_endpoint(&self, ep: SocketAddr) {
-        let mut guard = self.endpoint.write().unwrap();
-        if guard.disable_roaming && guard.addr.is_some() {
-            return;
-        }
-        guard.addr = Some(ep);
-    }
-
-    fn backend_endpoint(&self) -> Option<SocketAddr> {
-        self.endpoint.read().unwrap().addr
-    }
-
-    pub fn last_handshake_secs(&self) -> (i64, i64) {
-        let ns = self.last_handshake_ns.load(Ordering::Relaxed);
-        if ns == 0 {
-            return (0, 0);
-        }
-        (ns / 1_000_000_000, ns % 1_000_000_000)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Index table
-// ---------------------------------------------------------------------------
-
-#[derive(Clone)]
-pub enum IndexSlot {
-    Handshake,
-    Keypair(Arc<Keypair>),
-}
-
-#[derive(Clone)]
-pub struct IndexEntry {
-    pub peer_id: u64,
-    pub slot: IndexSlot,
-}
-
-// ---------------------------------------------------------------------------
-// Device
-// ---------------------------------------------------------------------------
-
-struct RuntimeConfig {
-    private_key: [u8; 32],
-    listen_port: u16,
-    fwmark: u32,
-    obf: Obfuscation,
-    disable_cookies: bool,
-    broken_mobile_semantics: bool,
-    rekey_after_time: UintRange,
-    rekey_timeout: UintRange,
-    reject_after_time: UintRange,
-    keepalive_timeout: UintRange,
-    max_handshake_attempts: UintRange,
-}
-
-impl Default for RuntimeConfig {
+impl Default for ReadyGate {
     fn default() -> Self {
-        RuntimeConfig {
-            private_key: [0u8; 32],
-            listen_port: 0,
-            fwmark: 0,
-            obf: Obfuscation::awg_default(),
-            disable_cookies: false,
-            broken_mobile_semantics: true,
-            rekey_after_time: UintRange::default(),
-            rekey_timeout: UintRange::default(),
-            reject_after_time: UintRange::default(),
-            keepalive_timeout: UintRange::default(),
-            max_handshake_attempts: UintRange::default(),
+        ReadyGate { ready: Mutex::new(true), cv: std::sync::Condvar::new() }
+    }
+}
+
+impl ReadyGate {
+    /// `elemsContainer.Lock()` — block until the worker releases the batch.
+    pub fn wait(&self) {
+        let mut ready = self.ready.lock().unwrap();
+        while !*ready {
+            ready = self.cv.wait(ready).unwrap();
         }
     }
+
+    /// `elemsContainer.Unlock()`
+    pub fn mark(&self) {
+        *self.ready.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+
+    /// `Container` enters the queue locked.
+    pub fn reset(&self) {
+        *self.ready.lock().unwrap() = false;
+    }
+}
+
+#[derive(Default)]
+pub struct OutboundContainer {
+    /// `elems []*QueueOutboundElement`
+    pub elems: Vec<Arc<Mutex<QueueOutboundElement>>>,
+    pub gate: Arc<ReadyGate>,
+}
+
+#[derive(Default)]
+pub struct InboundContainer {
+    pub elems: Vec<Arc<Mutex<InboundElement>>>,
+    /// `elems []*QueueInboundElement`
+    pub gate: Arc<ReadyGate>,
+}
+
+impl OutboundContainer {
+    pub fn wait_ready(&self) {
+        self.gate.wait();
+    }
+    pub fn mark_ready(&self) {
+        self.gate.mark();
+    }
+    pub fn reset_ready(&self) {
+        self.gate.reset();
+    }
+}
+
+impl InboundContainer {
+    pub fn wait_ready(&self) {
+        self.gate.wait();
+    }
+    pub fn mark_ready(&self) {
+        self.gate.mark();
+    }
+    pub fn reset_ready(&self) {
+        self.gate.reset();
+    }
+}
+
+/// Element type of `QueueOutboundElementsContainer.elems`
+/// (`type QueueOutboundElement struct { buffer; packet; nonce; keypair; peer;
+/// padding; isKeepalive }`).
+#[derive(Default)]
+pub struct QueueOutboundElement {
+    pub buffer: Option<MessageBuffer>,
+    pub packet: Option<Vec<u8>>,
+    pub nonce: u64,
+    pub keypair: Option<Arc<Keypair>>,
+    pub peer: Option<Arc<Peer>>,
+    pub padding: u32,
+    pub is_keepalive: bool,
+}
+
+/// `type QueueOutboundElementsContainer struct { sync.Mutex; elems []*QueueOutboundElement }`
+pub type QueueOutboundElementsContainer = Arc<Mutex<OutboundContainer>>;
+
+/// `type QueueInboundElementsContainer struct { sync.Mutex; elems []*QueueInboundElement }`
+pub type QueueInboundElementsContainer = Arc<Mutex<InboundContainer>>;
+
+/// Element type of `QueueInboundElementsContainer.elems`
+/// (`type QueueInboundElement struct { buffer; packet; counter; keypair; endpoint; padding }`).
+pub type QueueInboundElement = Arc<Mutex<InboundElement>>;
+
+#[derive(Default)]
+pub struct InboundElement {
+    pub buffer: Option<MessageBuffer>,
+    pub packet: Option<Vec<u8>>,
+    pub counter: u64,
+    pub keypair: Option<Arc<Keypair>>,
+    pub endpoint: Option<SocketAddr>,
+    pub padding: u32,
+}
+
+/// `type QueueHandshakeElement struct { msgType; packet; endpoint; buffer }`
+#[derive(Clone)]
+pub struct QueueHandshakeElement {
+    pub msg_type: u32,
+    pub packet: Vec<u8>,
+    pub endpoint: SocketAddr,
+    pub buffer: Option<MessageBuffer>,
+}
+
+/// `type outboundQueue struct { c; wg }`
+pub struct OutboundQueue {
+    pub c: Channel<Option<QueueOutboundElementsContainer>>,
+    pub wg: crate::queue::WaitGroup,
+}
+
+/// `type inboundQueue struct { c; wg }`
+pub struct InboundQueue {
+    pub c: Channel<Option<QueueInboundElementsContainer>>,
+    pub wg: crate::queue::WaitGroup,
+}
+
+/// `type handshakeQueue struct { c; wg }`
+pub struct HandshakeQueue {
+    pub c: Channel<QueueHandshakeElement>,
+    pub wg: crate::queue::WaitGroup,
+}
+
+impl OutboundQueue {
+    /// `device.queue.encryption.c <- v`
+    pub fn send(&self, v: Option<QueueOutboundElementsContainer>) {
+        self.c.send(v);
+    }
+    /// `<-device.queue.encryption.c`
+    pub fn recv(&self) -> Option<Option<QueueOutboundElementsContainer>> {
+        self.c.recv()
+    }
+}
+
+impl InboundQueue {
+    /// `device.queue.decryption.c <- v`
+    pub fn send(&self, v: Option<QueueInboundElementsContainer>) {
+        self.c.send(v);
+    }
+    /// `<-device.queue.decryption.c`
+    pub fn recv(&self) -> Option<Option<QueueInboundElementsContainer>> {
+        self.c.recv()
+    }
+}
+
+impl HandshakeQueue {
+    /// `device.queue.handshake.c <- v`
+    pub fn send(&self, v: QueueHandshakeElement) {
+        self.c.send(v);
+    }
+    /// `select { case device.queue.handshake.c <- v: default: }`
+    pub fn try_send(&self, v: QueueHandshakeElement) -> bool {
+        self.c.try_send(v).is_ok()
+    }
+    /// `<-device.queue.handshake.c`
+    pub fn recv(&self) -> Option<QueueHandshakeElement> {
+        self.c.recv()
+    }
+}
+
+/// Pools from `pools.go`.
+pub struct Pools {
+    pub inbound_elements_container: WaitPool<InboundContainer>,
+    pub outbound_elements_container: WaitPool<OutboundContainer>,
+    pub message_buffers: WaitPool<MessageBuffer>,
+    pub inbound_elements: WaitPool<InboundElement>,
+    pub outbound_elements: WaitPool<QueueOutboundElement>,
+}
+
+/// `type deviceState uint32` — down, up, closed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DeviceState {
+    Down,
+    Up,
+    Closed,
 }
 
 pub struct Device {
-    inner: Arc<Inner>,
-    threads: Mutex<Vec<JoinHandle<()>>>,
-}
+    // state
+    pub state: AtomicU32,
+    pub state_mutex: Mutex<()>,
 
-pub struct Inner {
+    // net
+    pub net: Net,
+
+    // staticIdentity
+    pub static_identity: RwLock<StaticIdentity>,
+
+    // peers
+    pub peers: RwLock<HashMap<Npk, Arc<Peer>>>,
+    pub peer_ids: RwLock<HashMap<u64, Arc<Peer>>>,
+
+    // rate
+    pub under_load_until: AtomicI64,
+    pub rate: Mutex<HashMap<IpAddr, (Instant, i64)>>,
+
+    pub allowedips: RwLock<AllowedIps>,
+    pub index_table: IndexTable,
+    pub cookie_checker: CookieChecker,
+
+    pub pool: Pools,
+
+    pub queue: Queues,
+
     pub tun: Arc<TunDevice>,
+    pub mtu_cell: AtomicI32,
     pub ifname: String,
-    pub mtu: usize,
-    closed: AtomicBool,
-    up: AtomicBool,
-    cfg: RwLock<RuntimeConfig>,
-    bind: RwLock<Option<Arc<Bind>>>,
-    peers: RwLock<HashMap<PublicKey, Arc<Peer>>>,
-    peers_by_id: RwLock<HashMap<u64, Arc<Peer>>>,
-    allowed: RwLock<AllowedIps>,
-    index: RwLock<HashMap<u32, IndexEntry>>,
-    cookie_checker: RwLock<CookieChecker>,
-    rate: Mutex<HashMap<IpAddr, (Instant, i64)>>,
-    load_window: Mutex<(Instant, u32)>,
-    next_peer_id: AtomicU64,
+
+    pub ipc_mutex: Mutex<()>,
+    pub closed: AtomicBool,
+
+    pub junk: Junk,
+    pub headers_init: AtomicUintRange,
+    pub headers_cookie: AtomicUintRange,
+    pub headers_response: AtomicUintRange,
+    pub headers_transport: AtomicUintRange,
+    pub paddings_init: AtomicU32,
+    pub paddings_response: AtomicU32,
+    pub paddings_cookie: AtomicU32,
+    pub paddings_transport: AtomicU32,
+    pub ipackets: Mutex<[Option<ObfChain>; 5]>,
+    pub header_protection: RwLock<Option<[u8; HEADER_CIPHER_KEY_SIZE]>>,
+    pub content_padding_addition: AtomicUintRange,
+    pub timings: Timings,
+    pub random_trailers: AtomicBool,
+    pub disable_cookies: AtomicBool,
+
+    // fwmark (device.net.fwmark)
+    pub fwmark: AtomicU32,
+
+    // runtime bits that have no Go counterpart but are needed on Android
+    pub listen_port: AtomicU32,
+    pub broken_roaming: AtomicBool,
+    pub next_peer_id: AtomicU64,
+
+    pub threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+
+    /// `Arc::new_cyclic` hands every routine the same `Weak<Device>` that the
+    /// Go code gets by capturing the device pointer.
+    pub self_weak: Mutex<Weak<Device>>,
 }
 
-const MAX_STAGED: usize = 256;
+pub struct Net {
+    pub bind: RwLock<Option<Arc<Bind>>>,
+}
 
-impl Inner {
-    fn closed(&self) -> bool {
-        self.closed.load(Ordering::Relaxed)
+pub struct StaticIdentity {
+    pub private_key: [u8; 32],
+    pub public_key: Npk,
+}
+
+pub struct Queues {
+    pub encryption: OutboundQueue,
+    pub decryption: InboundQueue,
+    pub handshake: HandshakeQueue,
+}
+
+pub struct Junk {
+    pub min: AtomicU32,
+    pub max: AtomicU32,
+    pub count: AtomicU32,
+}
+
+impl DeviceState {
+    fn from_u32(v: u32) -> DeviceState {
+        match v {
+            1 => DeviceState::Up,
+            2 => DeviceState::Closed,
+            _ => DeviceState::Down,
+        }
+    }
+}
+
+impl Device {
+    // -- state helpers ------------------------------------------------------
+
+    /// `(device *Device) deviceState()`
+    pub fn device_state(&self) -> DeviceState {
+        DeviceState::from_u32(self.state.load(Ordering::Relaxed))
     }
 
-    fn private_key(&self) -> [u8; 32] {
-        self.cfg.read().unwrap().private_key
+    /// `(device *Device) isClosed()`
+    pub fn is_closed(&self) -> bool {
+        self.device_state() == DeviceState::Closed
     }
 
-    fn obf(&self) -> Obfuscation {
-        self.cfg.read().unwrap().obf.clone()
+    /// `(device *Device) isUp()`
+    pub fn is_up(&self) -> bool {
+        self.device_state() == DeviceState::Up
     }
 
-    fn peer_by_key(&self, key: &PublicKey) -> Option<Arc<Peer>> {
-        self.peers.read().unwrap().get(key).cloned()
+    /// `peer.device` / the captured `device` pointer in the Go routines.
+    pub fn self_ref(&self) -> Weak<Device> {
+        self.self_weak.lock().unwrap().clone()
     }
 
-    fn peer_by_id(&self, id: u64) -> Option<Arc<Peer>> {
-        self.peers_by_id.read().unwrap().get(&id).cloned()
+    pub fn mtu(&self) -> usize {
+        self.mtu_cell.load(Ordering::Relaxed).max(0) as usize
     }
 
-    fn index_insert(&self, index: u32, entry: IndexEntry) {
-        self.index.write().unwrap().insert(index, entry);
+    // -- logging -----------------------------------------------------------
+
+    pub fn log_verbosef(&self, msg: &str) {
+        if std::env::var_os("AWG_TRACE").is_some() {
+            eprintln!("[awg] {msg}");
+        }
+        crate::jni::log_debug(msg);
     }
 
-    fn index_lookup(&self, index: u32) -> Option<IndexEntry> {
-        self.index.read().unwrap().get(&index).cloned()
+    pub fn log_errorf(&self, msg: &str) {
+        eprintln!("[awg] ERROR {msg}");
+        crate::jni::log_error(msg);
     }
 
-    fn index_remove_if_keypair(&self, index: u32, kp: *const Keypair) {
-        let mut guard = self.index.write().unwrap();
-        let remove = matches!(guard.get(&index), Some(IndexEntry { slot: IndexSlot::Keypair(k), .. }) if Arc::as_ptr(k) == kp);
-        if remove {
-            guard.remove(&index);
+    // -- construction ------------------------------------------------------
+
+    /// `func NewDevice(tunDevice tun.Device, bind conn.Bind, logger *Logger) *Device`
+    ///
+    /// The Android entry point: the TUN fd and the initial UAPI settings come
+    /// from `VpnService`.
+    pub fn new(tun_fd: RawFd, ifname: &str, settings: &str) -> Result<Arc<Device>, String> {
+        let device = Self::new_bare(tun_fd, ifname)?;
+        device.apply_uapi(settings)?;
+        device.up()?;
+        Ok(device)
+    }
+
+    /// The `Arc` the routines and peers hold on to (Go's bare `*Device`).
+    pub fn arc(&self) -> Arc<Device> {
+        self.self_ref().upgrade().expect("device dropped while running")
+    }
+
+    fn new_bare(tun_fd: RawFd, ifname: &str) -> Result<Arc<Device>, String> {
+        let tun = TunDevice::from_fd(tun_fd, DEFAULT_MTU).map_err(|e| format!("tun: {e}"))?;
+        let mtu = tun.mtu;
+        let device = Arc::new_cyclic(|weak| Device {
+            self_weak: Mutex::new(weak.clone()),
+            state: AtomicU32::new(0),
+            state_mutex: Mutex::new(()),
+            net: Net { bind: RwLock::new(None) },
+            static_identity: RwLock::new(StaticIdentity { private_key: [0u8; 32], public_key: Npk::default() }),
+            peers: RwLock::new(HashMap::new()),
+            peer_ids: RwLock::new(HashMap::new()),
+            under_load_until: AtomicI64::new(0),
+            rate: Mutex::new(HashMap::new()),
+            allowedips: RwLock::new(AllowedIps::default()),
+            index_table: IndexTable::default(),
+            cookie_checker: CookieChecker::default(),
+            pool: Pools {
+                inbound_elements_container: WaitPool::new(PREALLOCATED_BUFFERS_PER_POOL as u32, InboundContainer::default),
+                outbound_elements_container: WaitPool::new(PREALLOCATED_BUFFERS_PER_POOL as u32, OutboundContainer::default),
+                message_buffers: WaitPool::new(PREALLOCATED_BUFFERS_PER_POOL as u32, crate::queue::new_message_buffer),
+                inbound_elements: WaitPool::new(PREALLOCATED_BUFFERS_PER_POOL as u32, InboundElement::default),
+                outbound_elements: WaitPool::new(PREALLOCATED_BUFFERS_PER_POOL as u32, QueueOutboundElement::default),
+            },
+            queue: Queues {
+                encryption: OutboundQueue { c: Channel::new(QUEUE_OUTBOUND_SIZE), wg: crate::queue::WaitGroup::new() },
+                decryption: InboundQueue { c: Channel::new(QUEUE_INBOUND_SIZE), wg: crate::queue::WaitGroup::new() },
+                handshake: HandshakeQueue { c: Channel::new(QUEUE_HANDSHAKE_SIZE), wg: crate::queue::WaitGroup::new() },
+            },
+            tun: Arc::new(tun),
+            mtu_cell: AtomicI32::new(mtu as i32),
+            ifname: ifname.to_string(),
+            ipc_mutex: Mutex::new(()),
+            closed: AtomicBool::new(false),
+            junk: Junk { min: AtomicU32::new(0), max: AtomicU32::new(0), count: AtomicU32::new(0) },
+            headers_init: AtomicUintRange::default(),
+            headers_cookie: AtomicUintRange::default(),
+            headers_response: AtomicUintRange::default(),
+            headers_transport: AtomicUintRange::default(),
+            paddings_init: AtomicU32::new(0),
+            paddings_response: AtomicU32::new(0),
+            paddings_cookie: AtomicU32::new(0),
+            paddings_transport: AtomicU32::new(0),
+            ipackets: Mutex::new(Default::default()),
+            header_protection: RwLock::new(None),
+            content_padding_addition: AtomicUintRange::default(),
+            timings: Timings::default(),
+            random_trailers: AtomicBool::new(false),
+            disable_cookies: AtomicBool::new(false),
+            fwmark: AtomicU32::new(0),
+            listen_port: AtomicU32::new(0),
+            broken_roaming: AtomicBool::new(false),
+            next_peer_id: AtomicU64::new(1),
+            threads: Mutex::new(Vec::new()),
+        });
+
+        // `rang.FromUint32(MessageInitiationType, MessageInitiationType)` etc.
+        device.headers_init.store(UintRange::from_u32(MESSAGE_INITIATION_TYPE, MESSAGE_INITIATION_TYPE));
+        device.headers_response.store(UintRange::from_u32(MESSAGE_RESPONSE_TYPE, MESSAGE_RESPONSE_TYPE));
+        device.headers_cookie.store(UintRange::from_u32(MESSAGE_COOKIE_REPLY_TYPE, MESSAGE_COOKIE_REPLY_TYPE));
+        device.headers_transport.store(UintRange::from_u32(MESSAGE_TRANSPORT_TYPE, MESSAGE_TRANSPORT_TYPE));
+        device.index_table.init();
+
+        // start workers (`NewDevice`): NumCPU encryption/decryption/handshake
+        // workers, the TUN reader and the TUN event reader.
+        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        for i in 0..cpus {
+            let dev = device.clone();
+            spawn_named(&format!("awg-enc{}", i + 1), move || crate::send::routine_encryption(dev));
+            let dev = device.clone();
+            spawn_named(&format!("awg-dec{}", i + 1), move || crate::receive::routine_decryption(dev));
+            let dev = device.clone();
+            spawn_named(&format!("awg-hs{}", i + 1), move || crate::receive::routine_handshake(dev));
+        }
+        let dev = device.clone();
+        spawn_named("awg-tun", move || routine_read_from_tun(dev));
+
+        Ok(device)
+    }
+
+    // -- queues / pools ----------------------------------------------------
+
+    /// `(device *Device) BatchSize()`
+    pub fn batch_size(&self) -> usize {
+        crate::queue::QUEUE_STAGED_SIZE
+    }
+
+    pub fn new_outbound_element(&self) -> Arc<Mutex<QueueOutboundElement>> {
+        let elem = self.get_outbound_element();
+        {
+            let mut e = elem.lock().unwrap();
+            e.buffer = Some(self.get_message_buffer());
+            e.nonce = 0;
+            e.padding = self.paddings_transport.load(Ordering::Relaxed);
+            e.is_keepalive = false;
+        }
+        elem
+    }
+
+    pub fn get_inbound_elements_container(&self) -> QueueInboundElementsContainer {
+        Arc::new(Mutex::new(self.pool.inbound_elements_container.get()))
+    }
+    pub fn put_inbound_elements_container(&self, c: QueueInboundElementsContainer) {
+        let mut inner = c.lock().unwrap();
+        for e in inner.elems.drain(..) {
+            self.put_inbound_element(e);
+        }
+        drop(inner);
+        let taken = std::mem::take(&mut *c.lock().unwrap());
+        self.pool.inbound_elements_container.put(taken);
+    }
+    pub fn get_outbound_elements_container(&self) -> QueueOutboundElementsContainer {
+        Arc::new(Mutex::new(self.pool.outbound_elements_container.get()))
+    }
+    pub fn put_outbound_elements_container(&self, c: QueueOutboundElementsContainer) {
+        let mut inner = c.lock().unwrap();
+        for e in inner.elems.drain(..) {
+            self.put_outbound_element(e);
+        }
+        drop(inner);
+        let taken = std::mem::take(&mut *c.lock().unwrap());
+        self.pool.outbound_elements_container.put(taken);
+    }
+    pub fn get_message_buffer(&self) -> MessageBuffer {
+        self.pool.message_buffers.get()
+    }
+    pub fn put_message_buffer(&self, b: MessageBuffer) {
+        self.pool.message_buffers.put(b);
+    }
+    pub fn get_inbound_element(&self) -> QueueInboundElement {
+        Arc::new(Mutex::new(self.pool.inbound_elements.get()))
+    }
+    pub fn put_inbound_element(&self, e: QueueInboundElement) {
+        let mut inner = e.lock().unwrap();
+        if let Some(buf) = inner.buffer.take() {
+            self.put_message_buffer(buf);
+        }
+        *inner = InboundElement::default();
+        drop(inner);
+        let taken = std::mem::take(&mut *e.lock().unwrap());
+        self.pool.inbound_elements.put(taken);
+    }
+    pub fn get_outbound_element(&self) -> Arc<Mutex<QueueOutboundElement>> {
+        Arc::new(Mutex::new(self.pool.outbound_elements.get()))
+    }
+    pub fn put_outbound_element(&self, e: Arc<Mutex<QueueOutboundElement>>) {
+        let mut inner = e.lock().unwrap();
+        if let Some(buf) = inner.buffer.take() {
+            self.put_message_buffer(buf);
+        }
+        *inner = QueueOutboundElement::default();
+        drop(inner);
+        let taken = std::mem::take(&mut *e.lock().unwrap());
+        self.pool.outbound_elements.put(taken);
+    }
+
+    // -- peers -------------------------------------------------------------
+
+    /// `(device *Device) LookupPeer(pk NoisePublicKey) *Peer`
+    pub fn lookup_peer(&self, pk: &Npk) -> Option<Arc<Peer>> {
+        self.peers.read().unwrap().get(pk).cloned()
+    }
+
+    pub fn peer_by_id(&self, id: u64) -> Option<Arc<Peer>> {
+        self.peer_ids.read().unwrap().get(&id).cloned()
+    }
+
+    /// `(device *Device) NewPeer(pk NoisePublicKey) (*Peer, error)`
+    pub fn new_peer(&self, pk: Npk) -> Result<Arc<Peer>, String> {
+        if self.is_closed() {
+            return Err("device closed".into());
+        }
+        let mut peers = self.peers.write().unwrap();
+        if peers.len() >= MAX_PEERS {
+            return Err("too many peers".into());
+        }
+        if peers.contains_key(&pk) {
+            return Err("adding existing peer".into());
+        }
+        let id = self.next_peer_id.fetch_add(1, Ordering::Relaxed);
+        let peer = Arc::new(Peer::new(self.self_ref(), pk, id));
+        {
+            let weak = Arc::downgrade(&peer);
+            *peer.self_weak.lock().unwrap() = Some(weak);
+        }
+        {
+            let private = self.static_identity.read().unwrap().private_key;
+            let ss = crate::curve25519::shared_secret(private, pk.0).unwrap_or([0u8; 32]);
+            let mut hs = peer.handshake.lock().unwrap();
+            hs.precomputed_static_static = ss;
+            hs.remote_static = pk;
+        }
+        peer.timers_init();
+        peers.insert(pk, peer.clone());
+        self.peer_ids.write().unwrap().insert(id, peer.clone());
+        Ok(peer)
+    }
+
+    /// `(device *Device) RemovePeer(key NoisePublicKey)`
+    pub fn remove_peer(&self, pk: &Npk) {
+        let peer = self.peers.write().unwrap().remove(pk);
+        if let Some(peer) = peer {
+            self.allowedips.write().unwrap().remove_peer(peer.id);
+            peer.stop();
+            self.peer_ids.write().unwrap().remove(&peer.id);
         }
     }
 
-    fn new_index(&self, peer: &Arc<Peer>, spot: IndexSlot) -> u32 {
-        loop {
-            let idx = rand::u32();
-            let mut guard = self.index.write().unwrap();
-            if let std::collections::hash_map::Entry::Vacant(e) = guard.entry(idx) {
-                e.insert(IndexEntry { peer_id: peer.id, slot: spot });
-                return idx;
+    /// `(device *Device) RemoveAllPeers()`
+    pub fn remove_all_peers(&self) {
+        let peers: Vec<(Npk, Arc<Peer>)> = self.peers.write().unwrap().drain().collect();
+        for (_, peer) in peers {
+            self.allowedips.write().unwrap().remove_peer(peer.id);
+            peer.stop();
+        }
+        self.peer_ids.write().unwrap().clear();
+    }
+
+    /// `(device *Device) DeleteKeypair(key *Keypair)`
+    pub fn delete_keypair(&self, key: &Arc<Keypair>) {
+        self.index_table.delete(key.local_index);
+    }
+
+    /// `(device *Device) SetPrivateKey(sk NoisePrivateKey) error`
+    pub fn set_private_key(&self, sk: [u8; 32]) -> Result<(), String> {
+        {
+            let ident = self.static_identity.read().unwrap();
+            if ident.private_key == sk {
+                return Ok(());
+            }
+        }
+        let public = crate::curve25519::public_key(sk);
+        {
+            let mut ident = self.static_identity.write().unwrap();
+            ident.private_key = sk;
+            ident.public_key = Npk(public);
+        }
+        self.cookie_checker.init(&Npk(public));
+
+        // remove peers with matching public keys
+        let peers: Vec<(Npk, Arc<Peer>)> = self.peers.read().unwrap().iter().map(|(k, p)| (*k, p.clone())).collect();
+        for (key, peer) in &peers {
+            if peer.handshake.lock().unwrap().remote_static.0 == public {
+                self.remove_peer(key);
+            }
+        }
+
+        // do static-static DH pre-computations
+        for (_, peer) in &peers {
+            let ss = crate::curve25519::shared_secret(sk, peer.public_key.0).unwrap_or([0u8; 32]);
+            peer.handshake.lock().unwrap().precomputed_static_static = ss;
+        }
+        for (_, peer) in &peers {
+            peer.expire_current_keypairs();
+        }
+        Ok(())
+    }
+
+    // -- bind --------------------------------------------------------------
+
+    /// `(device *Device) BindUpdate() error`
+    pub fn bind_update(&self) -> Result<(), String> {
+        // close existing sockets
+        self.bind_close();
+
+        if !self.is_up() {
+            return Ok(());
+        }
+
+        let port = self.listen_port.load(Ordering::Relaxed) as u16;
+        let bind = Bind::open(port).map_err(|e| e.to_string())?;
+        let actual = bind.port();
+        self.listen_port.store(actual as u32, Ordering::Relaxed);
+        let mark = self.fwmark.load(Ordering::Relaxed);
+        if mark != 0 {
+            let _ = bind.set_mark(mark);
+        }
+        let bind = Arc::new(bind);
+
+        // clear cached source addresses
+        for peer in self.peers.read().unwrap().values() {
+            peer.mark_endpoint_src_for_clearing();
+        }
+
+        *self.net.bind.write().unwrap() = Some(bind.clone());
+        let mut threads = self.threads.lock().unwrap();
+        let me = self.arc();
+        if let Some(sock) = bind.v4.clone() {
+            let dev = me.clone();
+            if let Ok(h) = std::thread::Builder::new().name("awg-recv4".into()).spawn(move || routine_receive_incoming(dev, sock)) {
+                threads.push(h);
+            }
+        }
+        if let Some(sock) = bind.v6.clone() {
+            let dev = me.clone();
+            if let Ok(h) = std::thread::Builder::new().name("awg-recv6".into()).spawn(move || routine_receive_incoming(dev, sock)) {
+                threads.push(h);
+            }
+        }
+        self.log_verbosef("UDP bind has been updated");
+        Ok(())
+    }
+
+    /// `(device *Device) BindClose() error`
+    pub fn bind_close(&self) {
+        *self.net.bind.write().unwrap() = None;
+    }
+
+    /// `(device *Device) BindSetMark(mark uint32) error`
+    pub fn bind_set_mark(&self, mark: u32) -> Result<(), String> {
+        if self.fwmark.load(Ordering::Relaxed) == mark {
+            return Ok(());
+        }
+        self.fwmark.store(mark, Ordering::Relaxed);
+        if self.is_up() {
+            if let Some(bind) = self.net.bind.read().unwrap().as_ref() {
+                bind.set_mark(mark).map_err(|e| e.to_string())?;
+            }
+        }
+        for peer in self.peers.read().unwrap().values() {
+            peer.mark_endpoint_src_for_clearing();
+        }
+        Ok(())
+    }
+
+    // -- up / down ---------------------------------------------------------
+
+    /// `(device *Device) Up() error`
+    pub fn up(&self) -> Result<(), String> {
+        self.change_state(DeviceState::Up)
+    }
+
+    /// `(device *Device) Down() error`
+    pub fn down(&self) -> Result<(), String> {
+        self.change_state(DeviceState::Down)
+    }
+
+    fn change_state(&self, want: DeviceState) -> Result<(), String> {
+        let _guard = self.state_mutex.lock().unwrap();
+        let old = self.device_state();
+        if old == DeviceState::Closed {
+            self.log_verbosef("Interface closed, ignored requested state");
+            return Ok(());
+        }
+        match want {
+            w if w == old => Ok(()),
+            DeviceState::Up => {
+                self.state.store(DeviceState::Up as u32, Ordering::Relaxed);
+                match self.up_locked() {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        self.state.store(DeviceState::Down as u32, Ordering::Relaxed);
+                        let _ = self.down_locked();
+                        Err(e)
+                    }
+                }
+            }
+            _ => {
+                self.state.store(DeviceState::Down as u32, Ordering::Relaxed);
+                self.down_locked()
             }
         }
     }
 
-    fn is_under_load(&self) -> bool {
-        let mut w = self.load_window.lock().unwrap();
-        if w.0.elapsed() > Duration::from_secs(1) {
-            *w = (Instant::now(), 0);
+    fn up_locked(&self) -> Result<(), String> {
+        if let Err(e) = self.bind_update() {
+            self.log_errorf(&format!("Unable to update bind: {e}"));
+            return Err(e);
         }
-        w.1 += 1;
-        w.1 >= 32
+        let _ipc = self.ipc_mutex.lock().unwrap();
+        for peer in self.peers.read().unwrap().values() {
+            peer.start();
+            if !peer.persistent_keepalive_interval.load().is_zero() {
+                crate::send::send_keepalive(peer);
+            }
+        }
+        Ok(())
     }
 
-    fn rate_allow(&self, ip: IpAddr) -> bool {
-        // 20 packets/s, burst 5 (mirrors amneziawg-go's ratelimiter).
+    fn down_locked(&self) -> Result<(), String> {
+        self.bind_close();
+        for peer in self.peers.read().unwrap().values() {
+            peer.stop();
+        }
+        Ok(())
+    }
+
+    /// `(device *Device) IsUnderLoad() bool`
+    pub fn is_under_load(&self) -> bool {
+        let queued = self.queue.handshake.c.len();
+        if queued >= QUEUE_HANDSHAKE_SIZE / 8 {
+            let until = crate::peer::now_unix_nanos() + UNDER_LOAD_AFTER_TIME.as_nanos() as i64;
+            self.under_load_until.store(until, Ordering::Relaxed);
+            return true;
+        }
+        self.under_load_until.load(Ordering::Relaxed) > crate::peer::now_unix_nanos()
+    }
+
+    /// `ratelimiter.Ratelimiter.Allow` — 20 packets/s with a burst of 5.
+    pub fn rate_allow(&self, ip: IpAddr) -> bool {
         const COST_NS: i64 = 50_000_000;
         const MAX_TOKENS: i64 = COST_NS * 5;
         let now = Instant::now();
@@ -362,181 +815,508 @@ impl Inner {
         }
     }
 
-    fn timings(&self) -> Timings {
-        let cfg = self.cfg.read().unwrap();
-        Timings {
-            rekey_after_time: cfg.rekey_after_time,
-            rekey_timeout: cfg.rekey_timeout,
-            reject_after_time: cfg.reject_after_time,
-            keepalive_timeout: cfg.keepalive_timeout,
-            max_handshake_attempts: cfg.max_handshake_attempts,
-        }
-    }
-}
+    // -- obfuscation / header helpers --------------------------------------
 
-#[derive(Clone, Copy)]
-struct Timings {
-    rekey_after_time: UintRange,
-    rekey_timeout: UintRange,
-    reject_after_time: UintRange,
-    keepalive_timeout: UintRange,
-    max_handshake_attempts: UintRange,
-}
-
-impl Timings {
-    fn rekey_min_timeout(&self) -> Duration {
-        if self.rekey_timeout.is_zero() {
-            REKEY_TIMEOUT
-        } else {
-            Duration::from_secs(self.rekey_timeout.lo as u64)
-        }
-    }
-    fn retransmit(&self) -> Duration {
-        if self.rekey_timeout.is_zero() {
-            REKEY_TIMEOUT
-        } else {
-            Duration::from_secs(self.rekey_timeout.pick() as u64)
-        }
-    }
-    fn keepalive(&self) -> Duration {
-        if self.keepalive_timeout.is_zero() {
-            KEEPALIVE_TIMEOUT
-        } else {
-            Duration::from_secs(self.keepalive_timeout.pick() as u64)
-        }
-    }
-    /// Re-handshake delay used when a handshake starts from scratch
-    /// (`KEEPALIVE_TIMEOUT + REKEY_TIMEOUT` in the reference implementation).
-    #[allow(dead_code)]
-    fn new_handshake(&self) -> Duration {
-        self.keepalive() + self.retransmit()
-    }
-    fn rekey_after(&self) -> Duration {
-        if self.rekey_after_time.is_zero() {
-            REKEY_AFTER_TIME
-        } else {
-            Duration::from_secs(self.rekey_after_time.pick() as u64)
-        }
-    }
-    /// Session expiry: `reject_after_time` UAPI knob, else the protocol default.
-    fn reject_after(&self) -> Duration {
-        if self.reject_after_time.is_zero() {
-            REJECT_AFTER_TIME
-        } else {
-            Duration::from_secs(self.reject_after_time.hi as u64)
-        }
-    }
-    fn max_handshakes(&self) -> u32 {
-        if self.max_handshake_attempts.is_zero() {
-            MAX_TIMER_HANDSHAKES
-        } else {
-            self.max_handshake_attempts.pick()
-        }
-    }
-    fn jitter(&self) -> Duration {
-        Duration::from_millis((rand::u32() % REKEY_TIMEOUT_JITTER_MS) as u64)
-    }
-}
-
-impl Device {
-    /// Create a device on an existing TUN fd (the Android `VpnService` path) and
-    /// apply the initial UAPI settings.
-    pub fn new(tun_fd: RawFd, ifname: &str, settings: &str) -> Result<Device, String> {
-        let mtu = detect_mtu(ifname, parsed_private_mtu(settings));
-        let tun = TunDevice::from_fd(tun_fd, mtu).map_err(|e| format!("tun: {e}"))?;
-        let cfg = RuntimeConfig::default();
-        let checker = CookieChecker::new(&[0u8; 32]);
-        let inner = Arc::new(Inner {
-            tun: Arc::new(tun),
-            ifname: ifname.to_string(),
-            mtu,
-            closed: AtomicBool::new(false),
-            up: AtomicBool::new(false),
-            cfg: RwLock::new(cfg),
-            bind: RwLock::new(None),
-            peers: RwLock::new(HashMap::new()),
-            peers_by_id: RwLock::new(HashMap::new()),
-            allowed: RwLock::new(AllowedIps::default()),
-            index: RwLock::new(HashMap::new()),
-            cookie_checker: RwLock::new(checker),
-            rate: Mutex::new(HashMap::new()),
-            load_window: Mutex::new((Instant::now(), 0)),
-            next_peer_id: AtomicU64::new(1),
-        });
-        let device = Device { inner: inner.clone(), threads: Mutex::new(Vec::new()) };
-
-        trace(&format!("Device::new({ifname}, mtu={mtu}) created"));
-        device.ipc_set(settings)?;
-        device.open_bind()?;
-        trace(&format!("device up on {} (tun {})", ifname, tun_fd));
-        inner.up.store(true, Ordering::Relaxed);
-        device.spawn_threads();
-        Ok(device)
+    /// `(device *Device) HeaderProtectionCipher(nonce []byte) cipher.Stream`
+    pub fn header_protection_cipher(&self, nonce: &[u8]) -> Option<crate::chacha::ChaCha20Keystream> {
+        let key = *self.header_protection.read().unwrap();
+        let key = key?;
+        let salt: [u8; 12] = nonce.try_into().ok()?;
+        Some(crate::chacha::ChaCha20Keystream::new(&key, &salt))
     }
 
-    fn spawn_threads(&self) {
-        let mut threads = self.threads.lock().unwrap();
-        // TUN reader.
-        let dev = self.inner.clone();
-        if let Ok(h) = std::thread::Builder::new().name("awg-tun".into()).spawn(move || tun_reader(dev)) {
-            trace(&format!("tun reader thread spawned ({:?})", h.thread().name()));
-            threads.push(h);
-        } else {
-            trace("FAILED to spawn tun reader");
+    /// `noise::UintRange` and `types::UintRange` describe the same wire value;
+    /// this bridges the two modules without leaking either type.
+    fn range_from_noise(r: crate::noise::UintRange) -> UintRange {
+        UintRange::from_u32(r.lo, r.hi)
+    }
+
+    /// `device.headers.<kind>` lookup by message type.
+    pub fn header_range(&self, msg_type: u32) -> UintRange {
+        match msg_type {
+            MESSAGE_INITIATION_TYPE => self.headers_init.load(),
+            MESSAGE_RESPONSE_TYPE => self.headers_response.load(),
+            MESSAGE_COOKIE_REPLY_TYPE => self.headers_cookie.load(),
+            MESSAGE_TRANSPORT_TYPE => self.headers_transport.load(),
+            _ => UintRange::default(),
         }
-        // UDP readers.
-        if let Some(bind) = self.inner.bind.read().unwrap().clone() {
-            for (sock, fam) in [(&bind.v4, 4), (&bind.v6, 6)] {
-                if let Some(sock) = sock {
-                    let dev = self.inner.clone();
-                    let sock = sock.clone();
-                    let name = format!("awg-udp{fam}");
-                    if let Ok(h) = std::thread::Builder::new().name(name).spawn(move || udp_reader(dev, sock)) {
-                        threads.push(h);
-                    }
+    }
+
+    /// `(device *Device) JunkPackets()`
+    pub fn junk_packets(&self) -> Vec<Vec<u8>> {
+        let count = self.junk.count.load(Ordering::Relaxed);
+        let min = self.junk.min.load(Ordering::Relaxed);
+        let max = self.junk.max.load(Ordering::Relaxed);
+        let mut out = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let len = if max > min { min + crate::rand::u32() % (max - min) } else { min };
+            let mut buf = vec![0u8; len as usize];
+            crate::rand::fill(&mut buf);
+            out.push(buf);
+        }
+        out
+    }
+
+    // -- key derivation ----------------------------------------------------
+
+    /// `(device *Device) CreateMessageInitiation` / `ConsumeMessageInitiation` /
+    /// `CreateMessageResponse` / `ConsumeMessageResponse` need the device's
+    /// identity; `HandshakeDevice` supplies it.
+    pub fn consume_message_initiation(&self, msg: &crate::noise_proto::MessageInitiation) -> Option<Arc<Peer>> {
+        let pre = crate::noise_proto::initiation_preamble(self, msg)?;
+        let peer = self.lookup_peer(&pre.peer_pk)?;
+        if !peer.is_running.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut hs = peer.handshake.lock().unwrap();
+        if crate::noise_proto::consume_message_initiation_from(self, msg, &mut hs, pre) {
+            Some(peer.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn create_message_response(&self, peer: &Arc<Peer>) -> Result<crate::noise_proto::MessageResponse, String> {
+        let mut hs = peer.handshake.lock().unwrap();
+        if hs.state != crate::noise_proto::HandshakeState::InitiationConsumed {
+            return Err("handshake initiation must be consumed first".into());
+        }
+        self.index_table.delete(hs.local_index);
+        let local_index = self.index_table.new_index_for_handshake(
+            crate::index_table::PeerRef::Weak(Arc::downgrade(peer)),
+            peer.handshake.clone(),
+        )?;
+        hs.local_index = local_index;
+        crate::noise_proto::create_message_response(self, &mut hs, local_index)
+    }
+
+    pub fn consume_message_response(&self, msg: &crate::noise_proto::MessageResponse) -> Option<Arc<Peer>> {
+        let entry = self.index_table.lookup(msg.receiver);
+        let peer = entry.peer?;
+        let ok = {
+            let mut hs = peer.handshake.lock().unwrap();
+            crate::noise_proto::consume_message_response(self, msg, &mut hs)
+        };
+        if ok {
+            Some(peer)
+        } else {
+            None
+        }
+    }
+
+    /// `(peer *Peer) BeginSymmetricSession() error`
+    pub fn begin_symmetric_session(&self, peer: &Arc<Peer>) -> Result<(), String> {
+        let mut hs = peer.handshake.lock().unwrap();
+        let index = hs.local_index;
+        let keys = crate::noise_proto::begin_symmetric_session(&mut hs)?;
+        hs.local_index = 0;
+        drop(hs);
+        let keypair = Arc::new(Keypair::new(keys.send_key, keys.recv_key, keys.is_initiator, keys.local_index, keys.remote_index));
+        // `SwapIndexForKeypair` only rewrites an existing entry; when the entry
+        // was removed (e.g. `DeleteKeypair` on rotation) the keypair would stay
+        // unreachable for the receive path, so re-insert it.
+        self.index_table.swap_index_for_keypair_or_insert(index, keypair.clone(), peer.clone());
+
+        let mut kp = peer.keypairs.lock().unwrap();
+        let previous = kp.previous.take();
+        let next = kp.next.take();
+        let current = kp.current.take();
+        if keys.is_initiator {
+            if let Some(n) = next {
+                kp.previous = Some(n.clone());
+                if let Some(c) = &current {
+                    self.delete_keypair(c);
                 }
+            } else {
+                kp.previous = current.clone();
+            }
+            if let Some(p) = &previous {
+                self.delete_keypair(p);
+            }
+            kp.current = Some(keypair);
+        } else {
+            kp.next = Some(keypair);
+            if let Some(n) = &next {
+                self.delete_keypair(n);
+            }
+            kp.previous = None;
+            if let Some(p) = &previous {
+                self.delete_keypair(p);
             }
         }
-        // Timer ticker.
-        let dev = self.inner.clone();
-        if let Ok(h) = std::thread::Builder::new().name("awg-timers".into()).spawn(move || timers_loop(dev)) {
-            threads.push(h);
-        }
-    }
-
-    fn open_bind(&self) -> Result<(), String> {
-        let port = self.inner.cfg.read().unwrap().listen_port;
-        let mark = self.inner.cfg.read().unwrap().fwmark;
-        let bind = Bind::open(port).map_err(|e| format!("failed to bind UDP socket on port {port}: {e}"))?;
-        if mark != 0 {
-            let _ = bind.set_mark(mark);
-        }
-        let actual = bind.port();
-        self.inner.cfg.write().unwrap().listen_port = actual;
-        *self.inner.bind.write().unwrap() = Some(Arc::new(bind));
         Ok(())
     }
 
-    pub fn tun_name(&self) -> &str {
-        &self.inner.ifname
-    }
+    // -- timing helpers (timers.go) ----------------------------------------
 
-    /// Set `SO_MARK` on the UDP sockets (the `protect()` substitute).
-    pub fn set_mark(&self, mark: u32) -> Result<(), String> {
-        self.inner.cfg.write().unwrap().fwmark = mark;
-        match self.inner.bind.read().unwrap().as_ref() {
-            Some(bind) => bind.set_mark(mark).map_err(|e| e.to_string()),
-            None => Err("no bind".into()),
+    /// `(device *Device) keyRefreshTimeoutSending()`
+    pub fn key_refresh_timeout_sending(&self) -> Duration {
+        let t = self.timings.rekey_after_time_sec.load();
+        if t.is_zero() {
+            REKEY_AFTER_TIME
+        } else {
+            Duration::from_secs(t.pick_one() as u64)
         }
     }
 
-    /// Statistics in UAPI `get=1` format (same data as `ipc_get`).
-    pub fn stats(&self) -> String {
-        self.ipc_get()
+    /// `(device *Device) keyRefreshTimeoutReceiving()`
+    pub fn key_refresh_timeout_receiving(&self) -> Duration {
+        let mut reject = REJECT_AFTER_TIME;
+        let mut keepalive = KEEPALIVE_TIMEOUT;
+        let mut rekey = REKEY_TIMEOUT;
+        let t = self.timings.reject_after_time_sec.load();
+        if !t.is_zero() {
+            reject = Duration::from_secs(t.pick_one() as u64);
+        }
+        let t = self.timings.keepalive_timeout_sec.load();
+        if !t.is_zero() {
+            keepalive = Duration::from_secs(t.lo() as u64);
+        }
+        let t = self.timings.rekey_timeout_sec.load();
+        if !t.is_zero() {
+            rekey = Duration::from_secs(t.lo() as u64);
+        }
+        reject.saturating_sub(keepalive + rekey)
     }
 
+    /// `(device *Device) keychainExpireTime()`
+    pub fn keychain_expire_time(&self) -> Duration {
+        let t = self.timings.reject_after_time_sec.load();
+        if t.is_zero() {
+            REJECT_AFTER_TIME
+        } else {
+            Duration::from_secs(t.hi() as u64)
+        }
+    }
+
+    /// `(device *Device) rekeyMinTimeout()`
+    pub fn rekey_min_timeout(&self) -> Duration {
+        let t = self.timings.rekey_timeout_sec.load();
+        if t.is_zero() {
+            REKEY_TIMEOUT
+        } else {
+            Duration::from_secs(t.lo() as u64)
+        }
+    }
+
+    /// `(device *Device) maxHandshakeAttemps()`
+    pub fn max_handshake_attemps(&self) -> u32 {
+        let t = self.timings.max_handshake_attemps.load();
+        if t.is_zero() {
+            MAX_TIMER_HANDSHAKES
+        } else {
+            t.pick_one()
+        }
+    }
+
+    // -- close / status ----------------------------------------------------
+
+    /// `(device *Device) Close()`
+    pub fn close(&self) {
+        let _state = self.state_mutex.lock().unwrap();
+        let _ipc = self.ipc_mutex.lock().unwrap();
+        if self.is_closed() {
+            return;
+        }
+        self.state.store(DeviceState::Closed as u32, Ordering::Relaxed);
+        self.log_verbosef("Device closing");
+
+        let _ = self.down_locked();
+        self.remove_all_peers();
+
+        // Unblock the workers and let them drain.
+        self.queue.encryption.c.close();
+        self.queue.decryption.c.close();
+        self.queue.handshake.c.close();
+        self.closed.store(true, Ordering::Relaxed);
+        self.log_verbosef("Device closed");
+    }
+
+    pub fn wait(&self) {
+        while !self.closed.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// `(device *Device) SendKeepalivesToPeersWithCurrentKeypair()`
+    pub fn send_keepalives_to_peers_with_current_keypair(&self) {
+        if !self.is_up() {
+            return;
+        }
+        let timeout = self.keychain_expire_time();
+        for peer in self.peers.read().unwrap().values() {
+            let kp = peer.keypairs.lock().unwrap();
+            let send = kp.current.as_ref().map(|k| k.created.elapsed() < timeout).unwrap_or(false);
+            drop(kp);
+            if send {
+                crate::send::send_keepalive(peer);
+            }
+        }
+    }
+
+    /// `(device *Device) DisableSomeRoamingForBrokenMobileSemantics()`
+    pub fn disable_some_roaming_for_broken_mobile_semantics(&self) {
+        self.broken_roaming.store(true, Ordering::Relaxed);
+        for peer in self.peers.read().unwrap().values() {
+            let mut ep = peer.endpoint.lock().unwrap();
+            ep.disable_roaming = ep.val.is_some();
+        }
+    }
+
+    // -- UAPI --------------------------------------------------------------
+
+    /// `IpcSetOperation` — applied line by line, merging into the live config.
+    pub fn apply_uapi(&self, settings: &str) -> Result<(), String> {
+        let cfg = uapi::parse_set(settings)?;
+        let _ipc = self.ipc_mutex.lock().unwrap();
+
+        if let Some(pk) = cfg.private_key {
+            self.set_private_key(pk)?;
+        }
+        if let Some(port) = cfg.listen_port {
+            self.listen_port.store(port as u32, Ordering::Relaxed);
+        }
+        if let Some(mark) = cfg.fwmark {
+            self.bind_set_mark(mark)?;
+        }
+
+        let obf = cfg.obfuscation;
+        if let Some(v) = obf.s1 {
+            self.paddings_init.store(v, Ordering::Relaxed);
+        }
+        if let Some(v) = obf.s2 {
+            self.paddings_response.store(v, Ordering::Relaxed);
+        }
+        if let Some(v) = obf.s3 {
+            self.paddings_cookie.store(v, Ordering::Relaxed);
+        }
+        if let Some(v) = obf.s4 {
+            self.paddings_transport.store(v, Ordering::Relaxed);
+        }
+        if let Some(v) = obf.h1 {
+            self.headers_init.store(Self::range_from_noise(v));
+        }
+        if let Some(v) = obf.h2 {
+            self.headers_response.store(Self::range_from_noise(v));
+        }
+        if let Some(v) = obf.h3 {
+            self.headers_cookie.store(Self::range_from_noise(v));
+        }
+        if let Some(v) = obf.h4 {
+            self.headers_transport.store(Self::range_from_noise(v));
+        }
+        if let Some(v) = obf.junk_min {
+            self.junk.min.store(v, Ordering::Relaxed);
+        }
+        if let Some(v) = obf.junk_max {
+            self.junk.max.store(v, Ordering::Relaxed);
+        }
+        if let Some(v) = obf.junk_count {
+            self.junk.count.store(v, Ordering::Relaxed);
+        }
+        {
+            let mut ipackets = self.ipackets.lock().unwrap();
+            for (i, p) in obf.ipackets.iter().enumerate() {
+                if let Some(chain) = p {
+                    ipackets[i] = chain.clone();
+                }
+            }
+        }
+        if let Some(key) = obf.header_protection_key {
+            *self.header_protection.write().unwrap() = if key.iter().all(|&b| b == 0) { None } else { Some(key) };
+        }
+        if let Some(v) = obf.content_padding_addition {
+            self.content_padding_addition.store(Self::range_from_noise(v));
+        }
+        if let Some(v) = obf.random_trailers {
+            self.random_trailers.store(v, Ordering::Relaxed);
+        }
+        if let Some(v) = obf.disable_cookies {
+            self.disable_cookies.store(v, Ordering::Relaxed);
+        }
+        if let Some(v) = obf.rekey_after_time {
+            self.timings.rekey_after_time_sec.store(Self::range_from_noise(v));
+        }
+        if let Some(v) = obf.rekey_timeout {
+            self.timings.rekey_timeout_sec.store(Self::range_from_noise(v));
+        }
+        if let Some(v) = obf.reject_after_time {
+            self.timings.reject_after_time_sec.store(Self::range_from_noise(v));
+        }
+        if let Some(v) = obf.keepalive_timeout {
+            self.timings.keepalive_timeout_sec.store(Self::range_from_noise(v));
+        }
+        if let Some(v) = obf.max_handshake_attempts {
+            self.timings.max_handshake_attemps.store(Self::range_from_noise(v));
+        }
+
+        if cfg.replace_peers {
+            self.remove_all_peers();
+        }
+        for peer_cfg in cfg.peers {
+            self.upsert_peer(peer_cfg)?;
+        }
+        if self.broken_roaming.load(Ordering::Relaxed) {
+            self.disable_some_roaming_for_broken_mobile_semantics();
+        }
+        Ok(())
+    }
+
+    fn upsert_peer(&self, cfg: uapi::PeerConfig) -> Result<(), String> {
+        let pk = Npk(cfg.public_key);
+        let peer = match self.lookup_peer(&pk) {
+            Some(p) => p,
+            None => self.new_peer(pk)?,
+        };
+        {
+            let mut hs = peer.handshake.lock().unwrap();
+            if let Some(psk) = cfg.preshared_key {
+                hs.preshared_key = psk;
+            }
+        }
+        if let Some(ep) = cfg.endpoint {
+            let mut e = peer.endpoint.lock().unwrap();
+            e.val = Some(ep);
+        }
+        let keepalive = Self::range_from_noise(cfg.persistent_keepalive_interval);
+        peer.persistent_keepalive_interval.store(keepalive);
+        {
+            let mut allowed = self.allowedips.write().unwrap();
+            for (prefix, add) in &cfg.allowed_ips {
+                if *add {
+                    allowed.insert(*prefix, peer.id);
+                } else {
+                    allowed.remove(*prefix, peer.id);
+                }
+            }
+        }
+        // Peers created while the device is up must start immediately.
+        if self.is_up() {
+            peer.start();
+        }
+        Ok(())
+    }
+
+    /// `IpcGetOperation`
+    pub fn ipc_get(&self) -> String {
+        self.stats()
+    }
+
+    /// `IpcGetOperation` output (identical key order to `uapi.go`).
+    pub fn stats(&self) -> String {
+        let mut out = String::new();
+        let ident = self.static_identity.read().unwrap();
+        if ident.private_key.iter().any(|&b| b != 0) {
+            out.push_str(&format!("private_key={}\n", uapi::hex_encode(&ident.private_key)));
+        }
+        drop(ident);
+        let port = self.listen_port.load(Ordering::Relaxed);
+        if port != 0 {
+            out.push_str(&format!("listen_port={port}\n"));
+        }
+        let fwmark = self.fwmark.load(Ordering::Relaxed);
+        if fwmark != 0 {
+            out.push_str(&format!("fwmark={fwmark}\n"));
+        }
+        let s = |v: &AtomicU32| v.load(Ordering::Relaxed);
+        if s(&self.junk.count) != 0 {
+            out.push_str(&format!("jc={}\n", s(&self.junk.count)));
+        }
+        if s(&self.junk.min) != 0 {
+            out.push_str(&format!("jmin={}\n", s(&self.junk.min)));
+        }
+        if s(&self.junk.max) != 0 {
+            out.push_str(&format!("jmax={}\n", s(&self.junk.max)));
+        }
+        if s(&self.paddings_init) != 0 {
+            out.push_str(&format!("s1={}\n", s(&self.paddings_init)));
+        }
+        if s(&self.paddings_response) != 0 {
+            out.push_str(&format!("s2={}\n", s(&self.paddings_response)));
+        }
+        if s(&self.paddings_cookie) != 0 {
+            out.push_str(&format!("s3={}\n", s(&self.paddings_cookie)));
+        }
+        if s(&self.paddings_transport) != 0 {
+            out.push_str(&format!("s4={}\n", s(&self.paddings_transport)));
+        }
+        let ranges = [
+            ("h1", self.headers_init.load()),
+            ("h2", self.headers_response.load()),
+            ("h3", self.headers_cookie.load()),
+            ("h4", self.headers_transport.load()),
+        ];
+        for (name, r) in ranges {
+            if !r.is_zero() {
+                out.push_str(&format!("{name}={}\n", r.to_string_range()));
+            }
+        }
+        {
+            let ipackets = self.ipackets.lock().unwrap();
+            for (i, chain) in ipackets.iter().enumerate() {
+                if let Some(chain) = chain {
+                    out.push_str(&format!("i{}={}\n", i + 1, chain.spec));
+                }
+            }
+        }
+        if let Some(key) = *self.header_protection.read().unwrap() {
+            out.push_str(&format!("header_protection_key={}\n", uapi::hex_encode(&key)));
+        }
+        if !self.content_padding_addition.load().is_zero() {
+            out.push_str(&format!("content_padding_addition={}\n", self.content_padding_addition.load().to_string_range()));
+        }
+        if self.random_trailers.load(Ordering::Relaxed) {
+            out.push_str("random_trailers=1\n");
+        }
+        if self.disable_cookies.load(Ordering::Relaxed) {
+            out.push_str("disable_cookies=1\n");
+        }
+        for (name, r) in [
+            ("rekey_after_time", self.timings.rekey_after_time_sec.load()),
+            ("rekey_timeout", self.timings.rekey_timeout_sec.load()),
+            ("reject_after_time", self.timings.reject_after_time_sec.load()),
+            ("keepalive_timeout", self.timings.keepalive_timeout_sec.load()),
+            ("max_handshake_attempts", self.timings.max_handshake_attemps.load()),
+        ] {
+            if !r.is_zero() {
+                out.push_str(&format!("{name}={}\n", r.to_string_range()));
+            }
+        }
+
+        let peers: Vec<Arc<Peer>> = self.peers.read().unwrap().values().cloned().collect();
+        let allowed = self.allowedips.read().unwrap();
+        for peer in peers {
+            out.push_str(&format!("public_key={}\n", uapi::hex_encode(&peer.public_key.0)));
+            let psk = peer.handshake.lock().unwrap().preshared_key;
+            if psk.iter().any(|&b| b != 0) {
+                out.push_str(&format!("preshared_key={}\n", uapi::hex_encode(&psk)));
+            }
+            out.push_str("protocol_version=1\n");
+            let ep = peer.endpoint.lock().unwrap().val;
+            if let Some(ep) = ep {
+                out.push_str(&format!("endpoint={ep}\n"));
+            }
+            let (secs, nsecs) = peer.last_handshake_secs();
+            out.push_str(&format!("last_handshake_time_sec={secs}\n"));
+            out.push_str(&format!("last_handshake_time_nsec={nsecs}\n"));
+            out.push_str(&format!("tx_bytes={}\n", peer.tx_bytes.load(Ordering::Relaxed)));
+            out.push_str(&format!("rx_bytes={}\n", peer.rx_bytes.load(Ordering::Relaxed)));
+            let pka = peer.persistent_keepalive_interval.load();
+            if !pka.is_zero() {
+                out.push_str(&format!("persistent_keepalive_interval={}\n", pka.to_string_range()));
+            }
+            for prefix in allowed.prefixes_for(peer.id) {
+                out.push_str(&format!("allowed_ip={prefix}\n"));
+            }
+        }
+        out.push('\n');
+        out
+    }
+
+    // -- Android / host helpers -------------------------------------------
+
     pub fn socket_v4(&self) -> i32 {
-        self.inner
+        self.net
             .bind
             .read()
             .unwrap()
@@ -547,7 +1327,7 @@ impl Device {
     }
 
     pub fn socket_v6(&self) -> i32 {
-        self.inner
+        self.net
             .bind
             .read()
             .unwrap()
@@ -558,1180 +1338,126 @@ impl Device {
     }
 
     pub fn listen_port(&self) -> u16 {
-        self.inner.cfg.read().unwrap().listen_port
+        self.listen_port.load(Ordering::Relaxed) as u16
     }
 
-    /// Pin the endpoint of an existing peer (native host/CLI and tests; the app
-    /// configures peers purely through the UAPI `ipc_set` path).
-    ///
-    /// Roaming stays enabled, like amneziawg-go: once authenticated packets
-    /// arrive from a new address the endpoint follows them.
-    pub fn set_peer_endpoint(&self, peer_pk: &PublicKey, endpoint: SocketAddr) -> Result<(), String> {
-        let peer = self
-            .inner
-            .peer_by_key(peer_pk)
-            .ok_or_else(|| "unknown peer".to_string())?;
-        if peer.endpoint().is_none() {
-            peer.timers.lock().unwrap().last_sent_any = Some(Instant::now());
+    pub fn set_mark(&self, mark: u32) -> Result<(), String> {
+        self.bind_set_mark(mark)
+    }
+
+    pub fn tun_name(&self) -> &str {
+        &self.ifname
+    }
+
+    pub fn set_peer_endpoint(&self, peer_pk: &Npk, endpoint: SocketAddr) -> Result<(), String> {
+        let peer = self.lookup_peer(peer_pk).ok_or_else(|| "unknown peer".to_string())?;
+        {
+            let mut ep = peer.endpoint.lock().unwrap();
+            ep.val = Some(endpoint);
         }
-        peer.endpoint.write().unwrap().addr = Some(endpoint);
+        // Go's UAPI path never rewrites an endpoint after the peer started, so
+        // the rekey suppression does not need resetting there. This helper is
+        // used by the native host/tests right after creation, so allow the next
+        // packet to start a handshake immediately.
+        peer.handshake.lock().unwrap().last_sent_handshake = None;
         Ok(())
     }
 
-    /// The endpoint currently used for a peer (test/diagnostic helper).
-    pub fn peer_endpoint(&self, peer_pk: &PublicKey) -> Option<SocketAddr> {
-        self.inner.peer_by_key(peer_pk).and_then(|p| p.endpoint())
+    pub fn peer_endpoint(&self, peer_pk: &Npk) -> Option<SocketAddr> {
+        self.lookup_peer(peer_pk).and_then(|p| p.endpoint.lock().unwrap().val)
     }
 
-    // -- configuration ------------------------------------------------------
-
+    /// `DeviceHandle` compatibility (`device.rs` used to expose `ipc_set`).
     pub fn ipc_set(&self, settings: &str) -> Result<(), String> {
-        let cfg = uapi::parse_set(settings)?;
-        let inner = &self.inner;
-
-        if let Some(pk) = cfg.private_key {
-            let mut w = inner.cfg.write().unwrap();
-            w.private_key = pk;
-            drop(w);
-            let public = crate::curve25519::public_key(pk);
-            *inner.cookie_checker.write().unwrap() = CookieChecker::new(&public);
-            // Recompute static-static secrets and expire old sessions.
-            let peers: Vec<Arc<Peer>> = inner.peers.read().unwrap().values().cloned().collect();
-            for peer in peers {
-                let ss = crate::curve25519::shared_secret(pk, peer.public_key);
-                peer.handshake.lock().unwrap().precomputed_static_static = ss.unwrap_or([0u8; 32]);
-                self.expire_peer_session(&peer);
-            }
-        }
-
-        {
-            let mut w = inner.cfg.write().unwrap();
-            if let Some(port) = cfg.listen_port {
-                if port != w.listen_port {
-                    w.listen_port = port;
-                    drop(w);
-                    self.rebind(port)?;
-                }
-            }
-        }
-        if let Some(mark) = cfg.fwmark {
-            inner.cfg.write().unwrap().fwmark = mark;
-            if let Some(bind) = inner.bind.read().unwrap().as_ref() {
-                let _ = bind.set_mark(mark);
-            }
-        }
-
-        cfg.obfuscation.apply_to(&mut inner.cfg.write().unwrap().obf)?;
-        {
-            let mut w = inner.cfg.write().unwrap();
-            if let Some(v) = cfg.obfuscation.random_trailers {
-                w.obf.random_trailers = v;
-            }
-            if let Some(v) = cfg.obfuscation.disable_cookies {
-                w.disable_cookies = v;
-            }
-            if let Some(v) = cfg.obfuscation.rekey_after_time {
-                w.rekey_after_time = v;
-            }
-            if let Some(v) = cfg.obfuscation.rekey_timeout {
-                w.rekey_timeout = v;
-            }
-            if let Some(v) = cfg.obfuscation.reject_after_time {
-                w.reject_after_time = v;
-            }
-            if let Some(v) = cfg.obfuscation.keepalive_timeout {
-                w.keepalive_timeout = v;
-            }
-            if let Some(v) = cfg.obfuscation.max_handshake_attempts {
-                w.max_handshake_attempts = v;
-            }
-        }
-
-        if cfg.replace_peers {
-            self.remove_all_peers();
-        }
-        for peer_cfg in cfg.peers {
-            self.upsert_peer(peer_cfg)?;
-        }
-        Ok(())
-    }
-
-    fn rebind(&self, port: u16) -> Result<(), String> {
-        let mark = self.inner.cfg.read().unwrap().fwmark;
-        let bind = Bind::open(port).map_err(|e| format!("failed to set listen_port: {e}"))?;
-        if mark != 0 {
-            let _ = bind.set_mark(mark);
-        }
-        let actual = bind.port();
-        self.inner.cfg.write().unwrap().listen_port = actual;
-        let bind = Arc::new(bind);
-        *self.inner.bind.write().unwrap() = Some(bind.clone());
-        // Start readers for the new sockets.
-        let mut threads = self.threads.lock().unwrap();
-        if let Some(s) = bind.v4.clone() {
-            let dev = self.inner.clone();
-            if let Ok(h) = std::thread::Builder::new().name("awg-udp4".into()).spawn(move || udp_reader(dev, s)) {
-                threads.push(h);
-            }
-        }
-        if let Some(s) = bind.v6.clone() {
-            let dev = self.inner.clone();
-            if let Ok(h) = std::thread::Builder::new().name("awg-udp6".into()).spawn(move || udp_reader(dev, s)) {
-                threads.push(h);
-            }
-        }
-        Ok(())
-    }
-
-    fn upsert_peer(&self, cfg: PeerConfig) -> Result<(), String> {
-        trace(&format!("upsert peer {}", short_key(&cfg.public_key)));
-        let obf = self.inner.obf();
-        let peer = match self.inner.peer_by_key(&cfg.public_key) {
-            Some(p) => p,
-            None => {
-                let id = self.inner.next_peer_id.fetch_add(1, Ordering::Relaxed);
-                let peer = Peer::new(id, cfg.public_key, &obf);
-                let ss = crate::curve25519::shared_secret(self.inner.private_key(), cfg.public_key);
-                peer.handshake.lock().unwrap().precomputed_static_static = ss.unwrap_or([0u8; 32]);
-                self.inner.peers.write().unwrap().insert(cfg.public_key, peer.clone());
-                self.inner.peers_by_id.write().unwrap().insert(id, peer.clone());
-                peer
-            }
-        };
-
-        {
-            let mut hs = peer.handshake.lock().unwrap();
-            if let Some(psk) = cfg.preshared_key {
-                hs.preshared_key = psk;
-            }
-        }
-        if let Some(ep) = cfg.endpoint {
-            let mut e = peer.endpoint.write().unwrap();
-            e.addr = Some(ep);
-        }
-        *peer.persistent_keepalive.write().unwrap() = cfg.persistent_keepalive_interval;
-        if !cfg.persistent_keepalive_interval.is_zero() {
-            let interval = cfg.persistent_keepalive_interval.pick() as u64;
-            let mut t = peer.timers.lock().unwrap();
-            t.persistent_keepalive_next = Some(Instant::now() + Duration::from_secs(interval));
-        }
-
-        {
-            let mut allowed = self.inner.allowed.write().unwrap();
-            for (prefix, add) in &cfg.allowed_ips {
-                if *add {
-                    allowed.insert(*prefix, peer.id);
-                } else {
-                    allowed.remove(*prefix, peer.id);
-                }
-            }
-        }
-
-        // Broken mobile semantics: configured endpoints stop roaming (matches
-        // amneziawg-go's DisableSomeRoamingForBrokenMobileSemantics as used by
-        // the Android app right after IpcSet).
-        if self.inner.cfg.read().unwrap().broken_mobile_semantics && cfg.endpoint.is_some() {
-            peer.endpoint.write().unwrap().disable_roaming = true;
-        }
-        Ok(())
-    }
-
-    fn remove_peer(&self, peer: &Arc<Peer>) {
-        self.inner.allowed.write().unwrap().remove_peer(peer.id);
-        self.expire_peer_session(peer);
-        self.inner.peers.write().unwrap().remove(&peer.public_key);
-        self.inner.peers_by_id.write().unwrap().remove(&peer.id);
-    }
-
-    fn remove_all_peers(&self) {
-        let peers: Vec<Arc<Peer>> = self.inner.peers.read().unwrap().values().cloned().collect();
-        for p in peers {
-            self.remove_peer(&p);
-        }
-    }
-
-    fn expire_peer_session(&self, peer: &Arc<Peer>) {
-        let dropped = {
-            let mut keypairs = peer.keypairs.write().unwrap();
-            let dropped: Vec<Arc<Keypair>> = [keypairs.current.take(), keypairs.previous.take(), keypairs.next.take()]
-                .into_iter()
-                .flatten()
-                .collect();
-            dropped
-        };
-        for kp in dropped {
-            self.inner.index_remove_if_keypair(kp.local_index, Arc::as_ptr(&kp));
-        }
-        let mut hs = peer.handshake.lock().unwrap();
-        if hs.local_index != 0 {
-            self.inner.index.write().unwrap().remove(&hs.local_index);
-        }
-        hs.clear();
-    }
-
-    // -- packet processing --------------------------------------------------
-
-    fn send_to(&self, peer: &Peer, packet: &[u8]) -> std::io::Result<()> {
-        let ep = match peer.backend_endpoint() {
-            Some(e) => e,
-            None => {
-                return Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "no known endpoint for peer"))
-            }
-        };
-        let bind = self.inner.bind.read().unwrap().clone();
-        match bind {
-            Some(b) => {
-                b.send(packet, ep)?;
-                Ok(())
-            }
-            None => Err(std::io::Error::new(std::io::ErrorKind::NotConnected, "no bind")),
-        }
-    }
-
-    /// Encrypt and transmit one IP packet for a peer.
-    fn send_data(&self, peer: &Arc<Peer>, packet: &[u8]) {
-        let timings = self.inner.timings();
-        let kp = {
-            let guard = peer.keypairs.read().unwrap();
-            match guard.current() {
-                Some(k) if !k.expired() => k,
-                _ => {
-                    drop(guard);
-                    self.send_handshake_initiation(peer, false);
-                    return;
-                }
-            }
-        };
-        let nonce = kp.send_nonce.fetch_add(1, Ordering::Relaxed);
-        if nonce >= REJECT_AFTER_MESSAGES {
-            kp.send_nonce.store(REJECT_AFTER_MESSAGES, Ordering::Relaxed);
-            self.send_handshake_initiation(peer, false);
-            return;
-        }
-
-        let obf = self.inner.obf();
-        let s4 = obf.s4 as usize;
-        // Padding order (amneziawg-go): content_padding_addition, then
-        // random_trailers, then 16-byte alignment.  The bytes always live
-        // inside the AEAD-sealed payload, never after it.
-        let udp_window = peer.udp_window.load(Ordering::Relaxed) as usize;
-        let pad = obf.transport_padding(packet.len(), udp_window, self.inner.mtu);
-
-        let mut content = Vec::with_capacity(packet.len() + pad);
-        content.extend_from_slice(packet);
-        content.resize(packet.len() + pad, 0);
-
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[4..].copy_from_slice(&nonce.to_le_bytes());
-        let ct = aead_seal(&kp.send, &nonce_bytes, &content, &[]);
-
-        let mut out = vec![0u8; s4 + TRANSPORT_HEADER_LEN + ct.len()];
-        random_bytes(&mut out[..s4]);
-        let header = &mut out[s4..s4 + TRANSPORT_HEADER_LEN];
-        header[0..4].copy_from_slice(&obf.h4.pick().to_le_bytes());
-        header[4..8].copy_from_slice(&kp.remote_index.to_le_bytes());
-        header[8..16].copy_from_slice(&nonce.to_le_bytes());
-        let end = s4 + TRANSPORT_HEADER_LEN;
-        out[end..].copy_from_slice(&ct);
-
-        if let Some(key) = obf.header_protection_key {
-            let salt: [u8; 12] = out[..12].try_into().unwrap_or([0u8; 12]);
-            ChaCha20Keystream::new(&key, &salt).apply(&mut out[s4..s4 + TRANSPORT_HEADER_LEN]);
-        }
-        // Note: transport packets never get a random trailer: amneziawg-go
-        // authenticates the whole datagram, so anything appended would break
-        // the AEAD tag on the receiving side.
-
-        match self.send_to(peer, &out) {
-            Ok(()) => {
-                peer.tx_bytes.fetch_add(out.len() as u64, Ordering::Relaxed);
-                {
-                    let mut t = peer.timers.lock().unwrap();
-                    t.last_sent_any = Some(Instant::now());
-                    t.keepalive_deadline = None;
-                    t.data_sent_since_handshake = true;
-                }
-                self.arm_persistent_keepalive(peer);
-            }
-            Err(e) => trace(&format!("failed to send data packet: {e}")),
-        }
-        let _ = timings;
-    }
-
-    fn arm_persistent_keepalive(&self, peer: &Arc<Peer>) {
-        let range = *peer.persistent_keepalive.read().unwrap();
-        if range.is_zero() {
-            return;
-        }
-        let interval = Duration::from_secs(range.pick() as u64);
-        let mut t = peer.timers.lock().unwrap();
-        t.persistent_keepalive_next = Some(Instant::now() + interval);
-    }
-
-    fn send_keepalive(&self, peer: &Arc<Peer>) {
-        let kp = {
-            let guard = peer.keypairs.read().unwrap();
-            match guard.current() {
-                Some(k) if !k.expired() => k,
-                _ => return,
-            }
-        };
-        let obf = self.inner.obf();
-        let nonce = kp.send_nonce.fetch_add(1, Ordering::Relaxed);
-        if nonce >= REJECT_AFTER_MESSAGES {
-            return;
-        }
-        let mut nonce_bytes = [0u8; 12];
-        nonce_bytes[4..].copy_from_slice(&nonce.to_le_bytes());
-        let ct = aead_seal(&kp.send, &nonce_bytes, &[], &[]);
-        let s4 = obf.s4 as usize;
-        let mut out = vec![0u8; s4 + TRANSPORT_HEADER_LEN + ct.len()];
-        random_bytes(&mut out[..s4]);
-        let header = &mut out[s4..s4 + TRANSPORT_HEADER_LEN];
-        header[0..4].copy_from_slice(&obf.h4.pick().to_le_bytes());
-        header[4..8].copy_from_slice(&kp.remote_index.to_le_bytes());
-        header[8..16].copy_from_slice(&nonce.to_le_bytes());
-        out[s4 + TRANSPORT_HEADER_LEN..].copy_from_slice(&ct);
-        if let Some(key) = obf.header_protection_key {
-            let salt: [u8; 12] = out[..12].try_into().unwrap_or([0u8; 12]);
-            ChaCha20Keystream::new(&key, &salt).apply(&mut out[s4..s4 + TRANSPORT_HEADER_LEN]);
-        }
-        if let Ok(()) = self.send_to(peer, &out) {
-            peer.tx_bytes.fetch_add(out.len() as u64, Ordering::Relaxed);
-            let mut t = peer.timers.lock().unwrap();
-            t.last_sent_any = Some(Instant::now());
-            t.keepalive_deadline = None;
-        }
-        self.arm_persistent_keepalive(peer);
-    }
-
-    fn send_handshake_initiation(&self, peer: &Arc<Peer>, is_retry: bool) {
-        if self.inner.closed() || !self.inner.up.load(Ordering::Relaxed) {
-            return;
-        }
-        let timings = self.inner.timings();
-        let now = Instant::now();
-        {
-            let mut hs = peer.handshake.lock().unwrap();
-            if let Some(last) = hs.last_sent_handshake {
-                if now.duration_since(last) < timings.rekey_min_timeout() && !is_retry {
-                    return;
-                }
-            }
-            hs.last_sent_handshake = Some(now);
-        }
-        if !is_retry {
-            let mut t = peer.timers.lock().unwrap();
-            t.handshake_attempts = 0;
-            t.max_handshake_attempts = timings.max_handshakes();
-        }
-
-        let index = self.inner.new_index(peer, IndexSlot::Handshake);
-        let obf = self.inner.obf();
-        let window = peer.udp_window.load(Ordering::Relaxed) as usize;
-        let trailer = obf.trailer_len(INITIATION_LEN + obf.s1 as usize, window);
-        let packet = {
-            let mut hs = peer.handshake.lock().unwrap();
-            hs.local_index = index;
-            hs.create_initiation(&self.inner.private_key(), index, &obf, trailer)
-        };
-        let packet = match packet {
-            Ok(p) => p,
-            Err(e) => {
-                trace(&format!("failed to create initiation: {e}"));
-                self.inner.index.write().unwrap().remove(&index);
-                return;
-            }
-        };
-
-        // CPS + junk packets, then the initiation itself.
-        let mut batch = obf.ipacket_packets();
-        batch.extend(obf.junk_packets());
-        batch.push(packet);
-        let mut sent_any = false;
-        for p in &batch {
-            if self.send_to(peer, p).is_ok() {
-                peer.tx_bytes.fetch_add(p.len() as u64, Ordering::Relaxed);
-                sent_any = true;
-            }
-        }
-        if !sent_any {
-            self.inner.index.write().unwrap().remove(&index);
-            return;
-        }
-        trace(&format!("handshake initiation sent to {:?}", peer.endpoint()));
-        let mut t = peer.timers.lock().unwrap();
-        t.retransmit_at = Some(now + timings.retransmit() + timings.jitter());
-        t.last_sent_any = Some(now);
-    }
-
-    fn send_handshake_response(&self, peer: &Arc<Peer>, from: SocketAddr) {
-        let index = self.inner.new_index(peer, IndexSlot::Handshake);
-        let obf = self.inner.obf();
-        let window = peer.udp_window.load(Ordering::Relaxed) as usize;
-        let trailer = obf.trailer_len(RESPONSE_LEN + obf.s2 as usize, window);
-        let packet = {
-            let mut hs = peer.handshake.lock().unwrap();
-            hs.local_index = index;
-            hs.create_response(index, &obf, trailer)
-        };
-        match packet {
-            Ok(p) => {
-                if self.send_to(peer, &p).is_ok() {
-                    peer.tx_bytes.fetch_add(p.len() as u64, Ordering::Relaxed);
-                    // Derive the session right away (the initiator will use it).
-                    let derived = peer.handshake.lock().unwrap().begin_symmetric_session();
-                    if let Some((send, recv, is_initiator)) = derived {
-                        self.install_keypair(peer, send, recv, is_initiator, index);
-                        trace(&format!("handshake response sent to {from}"));
-                        peer.timers.lock().unwrap().retransmit_at = None;
-                    }
-                }
-            }
-            Err(e) => {
-                trace(&format!("failed to create response: {e}"));
-                self.inner.index.write().unwrap().remove(&index);
-            }
-        }
-    }
-
-    fn install_keypair(&self, peer: &Arc<Peer>, send: [u8; 32], recv: [u8; 32], is_initiator: bool, local_index: u32) {
-        let (remote_index, _) = {
-            let hs = peer.handshake.lock().unwrap();
-            (hs.remote_index, hs.local_index)
-        };
-        let kp = Arc::new(Keypair {
-            send,
-            receive: recv,
-            send_nonce: AtomicU64::new(0),
-            replay: Mutex::new(ReplayFilter::default()),
-            created: Instant::now(),
-            local_index,
-            remote_index,
-            is_initiator,
-        });
-        let dropped = {
-            let mut guard = peer.keypairs.write().unwrap();
-            guard.install(kp.clone())
-        };
-        trace(&format!("[{}] keypair installed (initiator={is_initiator}, idx={local_index})", self.inner.ifname));
-        self.inner.index_insert(local_index, IndexEntry { peer_id: peer.id, slot: IndexSlot::Keypair(kp) });
-        for old in dropped {
-            self.inner.index_remove_if_keypair(old.local_index, Arc::as_ptr(&old));
-        }
-    }
-
-    fn handle_udp(self: &Arc<Self>, mut buf: Vec<u8>, from: SocketAddr) {
-        if self.inner.closed() {
-            return;
-        }
-        let obf = self.inner.obf();
-        let info = match determine_packet_type(&obf, &mut buf) {
-            Some(i) => i,
-            None => return,
-        };
-        let pad = info.padding;
-        let cfg_private = self.inner.private_key();
-        match info.msg_type {
-            MSG_TRANSPORT => {
-                if buf.len() < pad + TRANSPORT_HEADER_LEN + 16 {
-                    return;
-                }
-                let packet = &mut buf[pad..];
-                let receiver = u32::from_le_bytes(packet[4..8].try_into().unwrap());
-                let entry = match self.inner.index_lookup(receiver) {
-                    Some(e) => e,
-                    None => {
-                        trace(&format!("transport for unknown receiver {receiver}"));
-                        return;
-                    }
-                };
-                let (peer, kp) = match entry.slot {
-                    IndexSlot::Keypair(kp) => match self.inner.peer_by_id(entry.peer_id) {
-                        Some(p) => (p, kp),
-                        None => return,
-                    },
-                    IndexSlot::Handshake => {
-                        trace("transport for handshake index");
-                        return;
-                    }
-                };
-                if kp.expired() {
-                    trace("transport on expired keypair");
-                    return;
-                }
-                let counter = u64::from_le_bytes(packet[8..16].try_into().unwrap());
-                // Noise nonce = 4 zero bytes || 64-bit little-endian counter.
-                let mut nonce_bytes = [0u8; 12];
-                nonce_bytes[4..].copy_from_slice(&counter.to_le_bytes());
-                let content = &packet[TRANSPORT_HEADER_LEN..];
-                let plain = match aead_open(&kp.receive, &nonce_bytes, content, &[]) {
-                    Some(p) => p,
-                    None => return,
-                };
-                {
-                    let mut replay = kp.replay.lock().unwrap();
-                    if !replay.validate_counter(counter, REJECT_AFTER_MESSAGES) {
-                        trace(&format!("replay reject, counter {counter}"));
-                        return;
-                    }
-                }
-                peer.rx_bytes.fetch_add((pad + TRANSPORT_HEADER_LEN + content.len()) as u64, Ordering::Relaxed);
-                let window = pad + TRANSPORT_HEADER_LEN + plain.len();
-                if (peer.udp_window.load(Ordering::Relaxed) as usize) < window {
-                    peer.udp_window.store(window as u32, Ordering::Relaxed);
-                }
-                if plain.is_empty() || plain[0] == 0 {
-                    trace("keepalive received");
-                    peer.set_endpoint(from);
-                    self.note_rx(&peer);
-                    return;
-                }
-                // Validate the packet and write it to the tun device.
-                let len = match plain[0] >> 4 {
-                    4 => {
-                        if plain.len() < 20 {
-                            return;
-                        }
-                        let total = u16::from_be_bytes([plain[2], plain[3]]) as usize;
-                        if total < 20 || total > plain.len() {
-                            return;
-                        }
-                        total
-                    }
-                    6 => {
-                        if plain.len() < 40 {
-                            return;
-                        }
-                        let total = u16::from_be_bytes([plain[4], plain[5]]) as usize + 40;
-                        if total > plain.len() {
-                            return;
-                        }
-                        total
-                    }
-                    _ => return,
-                };
-                let src = {
-                    let ip = &plain[..len];
-                    if ip[0] >> 4 == 4 {
-                        IpAddr::V4([ip[12], ip[13], ip[14], ip[15]])
-                    } else {
-                        let mut a = [0u8; 16];
-                        a.copy_from_slice(&ip[8..24]);
-                        IpAddr::V6(a)
-                    }
-                };
-                let allowed = self.inner.allowed.read().unwrap();
-                if allowed.lookup(src) != Some(peer.id) {
-                    trace("packet with disallowed source address");
-                    return;
-                }
-                drop(allowed);
-                if let Err(e) = self.inner.tun.write(&plain[..len]) {
-                    trace(&format!("failed to write to tun: {e}"));
-                }
-                peer.set_endpoint(from);
-                // First authenticated packet on a responder keypair completes the handshake.
-                let promoted_old = peer.keypairs.write().unwrap().promote_next(&kp);
-                if let Some(old) = &promoted_old {
-                    self.inner.index_remove_if_keypair(old.local_index, Arc::as_ptr(old));
-                }
-                let promoted = promoted_old.is_some();
-                if promoted || kp.is_initiator {
-                    self.mark_handshake_complete(&peer);
-                }
-                self.note_rx(&peer);
-            }
-            MSG_INITIATION => {
-                if info.msg_len != INITIATION_LEN {
-                    return;
-                }
-                let msg = &mut buf[pad..pad + INITIATION_LEN];
-                let under_load = self.inner.is_under_load();
-                let disable_cookies = self.inner.cfg.read().unwrap().disable_cookies;
-                {
-                    let checker = self.inner.cookie_checker.read().unwrap();
-                    if !checker.check_mac1(msg) {
-                        trace("invalid mac1");
-                        return;
-                    }
-                    if under_load && !disable_cookies {
-                        let src = ipaddr_bytes(from.ip());
-                        if !checker.check_mac2(msg, &src) {
-                            let recv = u32::from_le_bytes(msg[4..8].try_into().unwrap());
-                            let reply = self
-                                .inner
-                                .cookie_checker
-                                .write()
-                                .unwrap()
-                                .create_reply(msg, recv, &src, MSG_COOKIE_REPLY);
-                            if let Some(p) = reply {
-                                let _ = self.send_raw(&p, from);
-                            }
-                            return;
-                        }
-                        if !self.inner.rate_allow(uapi::parse_ip(&from.ip().to_string()).unwrap_or(IpAddr::V4([0; 4]))) {
-                            return;
-                        }
-                    }
-                }
-                // The first phase only needs our static private key; the peer
-                // specific second phase below decrypts the timestamp.
-                let parser = Handshake::new([0u8; 32]);
-                let consumed = match parser.consume_initiation(&cfg_private, msg) {
-                    Some(c) => c,
-                    None => return,
-                };
-                let peer = match self.inner.peer_by_key(&consumed.peer_pk) {
-                    Some(p) => p,
-                    None => {
-                        trace("initiation from unknown peer");
-                        return;
-                    }
-                };
-                let ts = {
-                    let mut hs = peer.handshake.lock().unwrap();
-                    hs.finish_consume_initiation(&consumed, msg)
-                };
-                if ts.is_none() {
-                    return;
-                }
-                peer.set_endpoint(from);
-                peer.rx_bytes.fetch_add(msg.len() as u64, Ordering::Relaxed);
-                trace(&format!("handshake initiation received from {from}"));
-                self.send_handshake_response(&peer, from);
-            }
-            MSG_RESPONSE => {
-                if info.msg_len != RESPONSE_LEN {
-                    return;
-                }
-                let msg = &buf[pad..pad + RESPONSE_LEN];
-                let receiver = u32::from_le_bytes(msg[8..12].try_into().unwrap());
-                let entry = match self.inner.index_lookup(receiver) {
-                    Some(e) => e,
-                    None => {
-                        trace(&format!("transport for unknown receiver {receiver}"));
-                        return;
-                    }
-                };
-                if !matches!(entry.slot, IndexSlot::Handshake) {
-                    return;
-                }
-                let peer = match self.inner.peer_by_id(entry.peer_id) {
-                    Some(p) => p,
-                    None => return,
-                };
-                {
-                    let checker = self.inner.cookie_checker.read().unwrap();
-                    if !checker.check_mac1(msg) {
-                        return;
-                    }
-                }
-                let (sender, local_index, derived) = {
-                    let mut hs = peer.handshake.lock().unwrap();
-                    let (sender, _receiver) = match hs.consume_response(&cfg_private, msg) {
-                        Some(v) => v,
-                        None => return,
-                    };
-                    let local_index = hs.local_index;
-                    let derived = hs.begin_symmetric_session();
-                    (sender, local_index, derived)
-                };
-                if let Some((send, recv, is_initiator)) = derived {
-                    self.install_keypair(&peer, send, recv, is_initiator, local_index);
-                    peer.set_endpoint(from);
-                    peer.rx_bytes.fetch_add(msg.len() as u64, Ordering::Relaxed);
-                    self.mark_handshake_complete(&peer);
-                    self.send_keepalive(&peer);
-                    trace(&format!("handshake response received from {from} (sender {sender})"));
-                }
-            }
-            MSG_COOKIE_REPLY => {
-                if info.msg_len != COOKIE_REPLY_LEN {
-                    return;
-                }
-                let msg = &buf[pad..pad + COOKIE_REPLY_LEN];
-                let receiver = u32::from_le_bytes(msg[4..8].try_into().unwrap());
-                let entry = match self.inner.index_lookup(receiver) {
-                    Some(e) => e,
-                    None => {
-                        trace(&format!("transport for unknown receiver {receiver}"));
-                        return;
-                    }
-                };
-                if !matches!(entry.slot, IndexSlot::Handshake) {
-                    return;
-                }
-                let peer = match self.inner.peer_by_id(entry.peer_id) {
-                    Some(p) => p,
-                    None => return,
-                };
-                let nonce: [u8; 24] = msg[8..32].try_into().unwrap();
-                let ct: [u8; 32] = msg[32..64].try_into().unwrap();
-                let ok = {
-                    let mut hs = peer.handshake.lock().unwrap();
-                    hs.cookie_generator.consume_reply(&nonce, &ct)
-                };
-                trace(&format!("cookie reply consumed: {ok}"));
-            }
-            _ => {}
-        }
-    }
-
-    fn send_raw(&self, buf: &[u8], to: SocketAddr) -> std::io::Result<()> {
-        let bind = self.inner.bind.read().unwrap().clone();
-        match bind {
-            Some(b) => b.send(buf, to).map(|_| ()),
-            None => Ok(()),
-        }
-    }
-
-    fn note_rx(&self, peer: &Arc<Peer>) {
-        let timings = self.inner.timings();
-        let mut t = peer.timers.lock().unwrap();
-        if t.keepalive_deadline.is_none() {
-            t.keepalive_deadline = Some(Instant::now() + timings.keepalive());
-        }
-        drop(t);
-        self.arm_persistent_keepalive(peer);
-    }
-
-    fn mark_handshake_complete(&self, peer: &Arc<Peer>) {
-        let now_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as i64)
-            .unwrap_or(0);
-        peer.last_handshake_ns.store(now_ns, Ordering::Relaxed);
-        let mut t = peer.timers.lock().unwrap();
-        t.handshake_attempts = 0;
-        t.retransmit_at = None;
-        t.data_sent_since_handshake = false;
-        drop(t);
-        self.arm_persistent_keepalive(peer);
-    }
-
-    /// Routes an outbound packet from the TUN device.
-    fn route_outbound(self: &Arc<Self>, packet: &[u8]) {
-        trace(&format!("routing outbound packet ({} bytes) for {}", packet.len(), self.inner.ifname));
-        let peer_id = {
-            let allowed = self.inner.allowed.read().unwrap();
-            allowed.lookup_packet(packet).map(|(id, _)| id)
-        };
-        let peer = match peer_id.and_then(|id| self.inner.peer_by_id(id)) {
-            Some(p) => p,
-            None => {
-                trace("no peer for outbound packet (allowed-ips miss)");
-                return;
-            }
-        };
-        let has_key = peer.keypairs.read().unwrap().current().is_some();
-        if !has_key {
-            {
-                let mut staged = peer.staged.lock().unwrap();
-                if staged.len() >= MAX_STAGED {
-                    staged.pop_front();
-                }
-                staged.push_back(packet.to_vec());
-            }
-            self.send_handshake_initiation(&peer, false);
-            return;
-        }
-        self.send_data(&peer, packet);
-    }
-
-    fn timer_tick(self: &Arc<Self>) {
-        if self.inner.closed() {
-            return;
-        }
-        let timings = self.inner.timings();
-        let peers: Vec<Arc<Peer>> = self.inner.peers.read().unwrap().values().cloned().collect();
-        let now = Instant::now();
-        for peer in peers {
-            let has_endpoint = peer.backend_endpoint().is_some();
-            let mut send_ka = false;
-            let mut send_init = false;
-            let mut give_up = false;
-            {
-                let mut t = peer.timers.lock().unwrap();
-                if let Some(at) = t.retransmit_at {
-                    if now >= at {
-                        if t.handshake_attempts >= t.max_handshake_attempts.max(1) {
-                            give_up = true;
-                            t.retransmit_at = None;
-                        } else {
-                            t.handshake_attempts += 1;
-                            send_init = true;
-                            t.retransmit_at = Some(now + timings.retransmit() + timings.jitter());
-                        }
-                    }
-                }
-                if let Some(dl) = t.keepalive_deadline {
-                    if now >= dl {
-                        send_ka = true;
-                        t.keepalive_deadline = None;
-                    }
-                }
-                if let (Some(next), false) = (t.persistent_keepalive_next, send_ka) {
-                    if now >= next {
-                        send_ka = true;
-                        let range = *peer.persistent_keepalive.read().unwrap();
-                        let interval = Duration::from_secs(range.pick().max(1) as u64);
-                        t.persistent_keepalive_next = Some(now + interval);
-                    }
-                }
-                // Rekey by time for the initiator.
-                if let Some(kp) = peer.keypairs.read().unwrap().current() {
-                    if kp.is_initiator && kp.created.elapsed() >= timings.rekey_after() {
-                        send_init = true;
-                    }
-                    if kp.created.elapsed() >= timings.reject_after() {
-                        // Session is over: force a fresh handshake and drop staged data.
-                        t.data_sent_since_handshake = false;
-                        send_init = kp.is_initiator;
-                    }
-                }
-            }
-            if give_up {
-                trace(&format!("peer {}: handshake did not complete, giving up", short_key(&peer.public_key)));
-                let mut staged = peer.staged.lock().unwrap();
-                staged.clear();
-                continue;
-            }
-            if send_init && has_endpoint {
-                self.send_handshake_initiation(&peer, true);
-            }
-            if send_ka {
-                self.send_keepalive(&peer);
-            }
-            // Flush staged packets once a session exists.
-            let has_key = peer.keypairs.read().unwrap().current().is_some();
-            if has_key {
-                let batch: Vec<Vec<u8>> = {
-                    let mut staged = peer.staged.lock().unwrap();
-                    staged.drain(..).collect()
-                };
-                for p in batch {
-                    self.send_data(&peer, &p);
-                }
-            }
-        }
-    }
-
-    // -- UAPI GET -----------------------------------------------------------
-
-    pub fn ipc_get(&self) -> String {
-        let mut out = String::new();
-        let cfg = self.inner.cfg.read().unwrap();
-        if cfg.private_key.iter().any(|&b| b != 0) {
-            out.push_str(&format!("private_key={}\n", uapi::hex_encode(&cfg.private_key)));
-        }
-        if cfg.listen_port != 0 {
-            out.push_str(&format!("listen_port={}\n", cfg.listen_port));
-        }
-        if cfg.fwmark != 0 {
-            out.push_str(&format!("fwmark={}\n", cfg.fwmark));
-        }
-        let obf = &cfg.obf;
-        if obf.junk_count != 0 {
-            out.push_str(&format!("jc={}\n", obf.junk_count));
-        }
-        if obf.junk_min != 0 {
-            out.push_str(&format!("jmin={}\n", obf.junk_min));
-        }
-        if obf.junk_max != 0 {
-            out.push_str(&format!("jmax={}\n", obf.junk_max));
-        }
-        if obf.s1 != 0 {
-            out.push_str(&format!("s1={}\n", obf.s1));
-        }
-        if obf.s2 != 0 {
-            out.push_str(&format!("s2={}\n", obf.s2));
-        }
-        if obf.s3 != 0 {
-            out.push_str(&format!("s3={}\n", obf.s3));
-        }
-        if obf.s4 != 0 {
-            out.push_str(&format!("s4={}\n", obf.s4));
-        }
-        if !obf.h1.is_zero() {
-            out.push_str(&format!("h1={}\n", obf.h1.as_string()));
-        }
-        if !obf.h2.is_zero() {
-            out.push_str(&format!("h2={}\n", obf.h2.as_string()));
-        }
-        if !obf.h3.is_zero() {
-            out.push_str(&format!("h3={}\n", obf.h3.as_string()));
-        }
-        if !obf.h4.is_zero() {
-            out.push_str(&format!("h4={}\n", obf.h4.as_string()));
-        }
-        for (i, ip) in obf.ipackets.iter().enumerate() {
-            if let Some(chain) = ip {
-                out.push_str(&format!("i{}={}\n", i + 1, chain.spec));
-            }
-        }
-        if let Some(key) = obf.header_protection_key {
-            out.push_str(&format!("header_protection_key={}\n", uapi::hex_encode(&key)));
-        }
-        if !obf.content_padding_addition.is_zero() {
-            out.push_str(&format!("content_padding_addition={}\n", obf.content_padding_addition.as_string()));
-        }
-        if obf.random_trailers {
-            out.push_str("random_trailers=1\n");
-        }
-        if cfg.disable_cookies {
-            out.push_str("disable_cookies=1\n");
-        }
-        if !cfg.rekey_after_time.is_zero() {
-            out.push_str(&format!("rekey_after_time={}\n", cfg.rekey_after_time.as_string()));
-        }
-        if !cfg.rekey_timeout.is_zero() {
-            out.push_str(&format!("rekey_timeout={}\n", cfg.rekey_timeout.as_string()));
-        }
-        if !cfg.reject_after_time.is_zero() {
-            out.push_str(&format!("reject_after_time={}\n", cfg.reject_after_time.as_string()));
-        }
-        if !cfg.keepalive_timeout.is_zero() {
-            out.push_str(&format!("keepalive_timeout={}\n", cfg.keepalive_timeout.as_string()));
-        }
-        if !cfg.max_handshake_attempts.is_zero() {
-            out.push_str(&format!("max_handshake_attempts={}\n", cfg.max_handshake_attempts.as_string()));
-        }
-        drop(cfg);
-
-        let peers: Vec<Arc<Peer>> = self.inner.peers.read().unwrap().values().cloned().collect();
-        let allowed = self.inner.allowed.read().unwrap();
-        for peer in peers {
-            out.push_str(&format!("public_key={}\n", uapi::hex_encode(&peer.public_key)));
-            let psk = peer.handshake.lock().unwrap().preshared_key;
-            if psk.iter().any(|&b| b != 0) {
-                out.push_str(&format!("preshared_key={}\n", uapi::hex_encode(&psk)));
-            }
-            out.push_str("protocol_version=1\n");
-            if let Some(ep) = peer.backend_endpoint() {
-                out.push_str(&format!("endpoint={}\n", ep));
-            }
-            let (secs, nsecs) = peer.last_handshake_secs();
-            out.push_str(&format!("last_handshake_time_sec={secs}\n"));
-            out.push_str(&format!("last_handshake_time_nsec={nsecs}\n"));
-            out.push_str(&format!("tx_bytes={}\n", peer.tx_bytes.load(Ordering::Relaxed)));
-            out.push_str(&format!("rx_bytes={}\n", peer.rx_bytes.load(Ordering::Relaxed)));
-            let pka = *peer.persistent_keepalive.read().unwrap();
-            if !pka.is_zero() {
-                out.push_str(&format!("persistent_keepalive_interval={}\n", pka.as_string()));
-            }
-            for prefix in allowed.prefixes_for(peer.id) {
-                out.push_str(&format!("allowed_ip={prefix}\n"));
-            }
-        }
-        out.push('\n');
-        out
-    }
-
-    pub fn close(&self) {
-        if self.inner.closed.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        self.inner.up.store(false, Ordering::Relaxed);
-        trace("device closing");
-        // Wake the readers by dropping the sockets; the threads exit on the flag.
-        *self.inner.bind.write().unwrap() = None;
-        let mut threads = self.threads.lock().unwrap();
-        for h in threads.drain(..) {
-            let _ = h.join();
-        }
-        trace("device closed");
+        self.apply_uapi(settings)
     }
 }
 
-impl Drop for Device {
-    fn drop(&mut self) {
-        self.close();
-    }
+
+
+fn spawn_named(name: &str, f: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new().name(name.into()).spawn(f);
 }
 
-fn ipaddr_bytes(ip: std::net::IpAddr) -> Vec<u8> {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let mut b = vec![4];
-            b.extend_from_slice(&v4.octets());
-            b
-        }
-        std::net::IpAddr::V6(v6) => {
-            let mut b = vec![6];
-            b.extend_from_slice(&v6.octets());
-            b
-        }
-    }
-}
-
-fn detect_mtu(ifname: &str, fallback: Option<u16>) -> usize {
-    let path = format!("/sys/class/net/{ifname}/mtu");
-    if let Ok(s) = std::fs::read_to_string(path) {
-        if let Ok(v) = s.trim().parse::<usize>() {
-            if v > 0 {
-                return v.min(MAX_CONTENT);
-            }
-        }
-    }
-    match fallback {
-        Some(v) => v as usize,
-        None => 1420,
-    }
-}
-
-fn parsed_private_mtu(settings: &str) -> Option<u16> {
-    for line in settings.lines() {
-        if let Some(v) = line.strip_prefix("mtu=") {
-            return v.trim().parse().ok();
-        }
-    }
-    None
-}
-
-fn short_key(key: &PublicKey) -> String {
-    let hex = uapi::hex_encode(&key[..4]);
-    format!("{hex}…")
-}
-
-pub fn trace(msg: &str) {
-    #[cfg(not(target_os = "android"))]
-    {
-        if std::env::var_os("AWG_TRACE").is_some() {
-            eprintln!("[awg-trace] {msg}");
-        }
-    }
-    #[cfg(target_os = "android")]
-    {
-        crate::jni::log_debug(msg);
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = msg;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Threads
-// ---------------------------------------------------------------------------
-
-fn udp_reader(device: Arc<Inner>, sock: Arc<UdpSock>) {
-    let mut buf = vec![0u8; 1 << 16];
+/// `(device *Device) RoutineReadFromTUN()`
+fn routine_read_from_tun(device: Arc<Device>) {
+    device.log_verbosef("Routine: TUN reader - started");
+    let mut buf = vec![0u8; MAX_SEGMENT_SIZE + 128];
     loop {
-        if device.closed() {
-            return;
+        if device.is_closed() {
+            break;
+        }
+        match device.tun.read(&mut buf) {
+            Ok(0) => {
+                if device.tun.wait_readable(100).is_err() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            Ok(n) => {
+                let data = buf[..n].to_vec();
+                crate::send::read_from_tun(&device, &data);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if device.tun.wait_readable(100).is_err() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            Err(_) => {
+                if device.is_closed() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+    device.log_verbosef("Routine: TUN reader - stopped");
+}
+
+/// `(device *Device) RoutineReceiveIncoming(maxBatchSize, recv)` — one socket.
+fn routine_receive_incoming(device: Arc<Device>, sock: Arc<UdpSock>) {
+    device.log_verbosef("Routine: receive incoming - started");
+    let mut buf = vec![0u8; MAX_SEGMENT_SIZE];
+    loop {
+        if device.is_closed() {
+            break;
         }
         match sock.recv(&mut buf) {
             Ok(Some((n, from))) => {
-                // `handle_udp` needs the full device, so it is invoked through
-                // the small shim below.
-                let mut data = buf[..n].to_vec();
-                dispatch(&device, &mut data, from);
+                let mut packet = buf[..n].to_vec();
+                crate::receive::receive_incoming_packet(&device, &mut packet, n, from);
             }
-            Ok(None) | Err(_) => {
-                // Drain the socket, then park in `poll()` instead of spinning;
-                // a 100 ms timeout keeps shutdown responsive.
-                if device.closed() {
-                    return;
-                }
-                if let Err(e) = crate::bind::wait_readable(sock.raw_fd(), 100) {
-                    trace(&format!("udp poll failed: {e}"));
+            Ok(None) => {
+                if crate::bind::wait_readable(sock.raw_fd(), 100).is_err() {
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
-        }
-    }
-}
-
-fn tun_reader(device: Arc<Inner>) {
-    let mut buf = vec![0u8; MAX_CONTENT + 128];
-    loop {
-        if device.closed() {
-            return;
-        }
-        match device.tun.read(&mut buf) {
-            Ok(n) if n > 0 => dispatch_tun(&device, &buf[..n]),
-            Ok(_) => {
-                // EAGAIN: wait for the interface to become readable.
-                if device.closed() {
-                    return;
+            Err(_) => {
+                if device.is_closed() {
+                    break;
                 }
-                if let Err(e) = device.tun.wait_readable(100) {
-                    trace(&format!("tun poll failed: {e}"));
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-            Err(e) => {
-                if e.kind() == std::io::ErrorKind::WouldBlock {
-                    if let Err(e) = device.tun.wait_readable(100) {
-                        trace(&format!("tun poll failed: {e}"));
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
-                } else if device.closed() {
-                    return;
-                } else {
-                    trace(&format!("tun read failed: {e}"));
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+                std::thread::sleep(Duration::from_millis(10));
             }
         }
     }
+    device.log_verbosef("Routine: receive incoming - stopped");
 }
 
-fn timers_loop(device: Arc<Inner>) {
-    while !device.closed() {
-        std::thread::sleep(Duration::from_millis(20));
-        if let Some(dev) = device.upgrade_ref() {
-            dev.timer_tick();
-        }
+/// `HandshakeDevice` implementation: the identity half of `noise-protocol.go`.
+impl HandshakeDevice for Device {
+    fn static_private_key(&self) -> crate::types::NoisePrivateKey {
+        self.static_identity.read().unwrap().private_key
     }
-}
-
-// The threads only hold `Arc<Inner>`; to call the `Device` methods we need the
-// `Arc<Device>`. A weak global slot bridges them (there is at most one device
-// per process from the app's point of view, but the slot is a map keyed by
-// pointer identity to support multiple tunnels).
-static DEVICES: Mutex<Option<Vec<(usize, std::sync::Weak<Device>)>>> = Mutex::new(None);
-
-fn register_device(dev: &Arc<Device>) {
-    let mut guard = DEVICES.lock().unwrap();
-    let list = guard.get_or_insert_with(Vec::new);
-    list.push((Arc::as_ptr(dev) as usize, Arc::downgrade(dev)));
-}
-
-fn dispatch(inner: &Arc<Inner>, data: &mut Vec<u8>, from: SocketAddr) {
-    if let Some(dev) = find_device(inner) {
-        dev.handle_udp(std::mem::take(data), from);
+    fn static_public_key(&self) -> Npk {
+        self.static_identity.read().unwrap().public_key
     }
-}
-
-fn dispatch_tun(inner: &Arc<Inner>, data: &[u8]) {
-    if let Some(dev) = find_device(inner) {
-        dev.route_outbound(data);
-    }
-}
-
-fn find_device(inner: &Arc<Inner>) -> Option<Arc<Device>> {
-    let guard = DEVICES.lock().unwrap();
-    let list = guard.as_ref()?;
-    for (ptr, weak) in list.iter().rev() {
-        if let Some(dev) = weak.upgrade() {
-            if Arc::as_ptr(&dev.inner) == Arc::as_ptr(inner) {
-                return Some(dev);
-            }
-        } else {
-            let _ = ptr;
-        }
-    }
-    None
-}
-
-trait UpgradeRef {
-    fn upgrade_ref(&self) -> Option<Arc<Device>>;
-}
-impl UpgradeRef for Arc<Inner> {
-    fn upgrade_ref(&self) -> Option<Arc<Device>> {
-        find_device(self)
+    fn pick_header(&self, kind: HeaderKind) -> u32 {
+        let range = match kind {
+            HeaderKind::Init => self.headers_init.load(),
+            HeaderKind::Response => self.headers_response.load(),
+            HeaderKind::Cookie => self.headers_cookie.load(),
+            HeaderKind::Transport => self.headers_transport.load(),
+        };
+        range.pick_one()
     }
 }
 
@@ -1742,8 +1468,7 @@ pub struct DeviceHandle {
 
 impl DeviceHandle {
     pub fn new(tun_fd: RawFd, ifname: &str, settings: &str) -> Result<DeviceHandle, String> {
-        let device = Arc::new(Device::new(tun_fd, ifname, settings)?);
-        register_device(&device);
+        let device = Device::new(tun_fd, ifname, settings)?;
         Ok(DeviceHandle { device })
     }
 }

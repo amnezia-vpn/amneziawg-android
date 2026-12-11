@@ -74,6 +74,22 @@ impl<T> Channel<T> {
     }
 
     /// Blocking receive; `None` once the channel is closed and drained.
+    /// Non-blocking receive (`select { case v := <-c: ... default: }`).
+    pub fn try_recv(&self) -> Option<T> {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(item) = inner.items.pop_front() {
+            self.can_send.notify_one();
+            return Some(item);
+        }
+        None
+    }
+
+    /// Drain semantics of `<-c` used by `flushOutboundQueue`/`flushInboundQueue`:
+    /// identical to `try_recv`, named after the Go call site.
+    pub fn recv_drain(&self) -> Option<T> {
+        self.try_recv()
+    }
+
     pub fn recv(&self) -> Option<T> {
         let mut inner = self.inner.lock().unwrap();
         loop {

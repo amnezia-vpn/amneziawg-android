@@ -8,6 +8,7 @@
 use awg_tunnel::blake2s;
 use awg_tunnel::curve25519;
 use awg_tunnel::device::{DeviceHandle, VERSION};
+use awg_tunnel::types::NoisePublicKey;
 use awg_tunnel::uapi::hex_encode;
 use std::io::{Read, Write};
 use std::os::unix::io::{AsRawFd, RawFd};
@@ -138,11 +139,11 @@ fn two_devices_talk() {
     // 2) Point each side at the other's real port.
     dev_a
         .device
-        .set_peer_endpoint(&b_pub, format!("127.0.0.1:{port_b}").parse().unwrap())
+        .set_peer_endpoint(&NoisePublicKey(b_pub), format!("127.0.0.1:{port_b}").parse().unwrap())
         .unwrap();
     dev_b
         .device
-        .set_peer_endpoint(&a_pub, format!("127.0.0.1:{port_a}").parse().unwrap())
+        .set_peer_endpoint(&NoisePublicKey(a_pub), format!("127.0.0.1:{port_a}").parse().unwrap())
         .unwrap();
 
     // 3) Inject a packet into tunnel A towards 10.0.0.2 (routed to peer B).
@@ -159,6 +160,7 @@ fn two_devices_talk() {
     let pkt2 = ipv4_packet([10, 0, 0, 2], [10, 0, 0, 1], b"pong from B");
     write_tun(&tun_b, &pkt2);
     let received = wait_read(&tun_a, &mut buf, Duration::from_secs(5));
+    eprintln!("DEBUG step5: received={received} expect={} first={:?}", pkt2.len(), &buf[..received.min(24)]);
     assert!(received > 0, "A did not receive the packet");
     assert_eq!(&buf[..received], &pkt2[..]);
 

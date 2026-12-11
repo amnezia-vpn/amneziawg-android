@@ -310,17 +310,20 @@ pub fn create_message_initiation(
 ///
 /// Returns the peer public key and the updated handshake state; the caller
 /// performs the peer lookup and stores the state under the peer's lock.
-pub fn consume_message_initiation(
-    dev: &dyn HandshakeDevice,
-    msg: &MessageInitiation,
-    hs: &mut Handshake,
-    peer_running: bool,
-) -> bool {
-    if msg.msg_type != MESSAGE_INITIATION_TYPE && msg.msg_type == 0 {
-        // Go compares against the constant only; keep that behaviour.
-    }
+/// Result of the first half of `ConsumeMessageInitiation`: the peer's static
+/// key plus the transcript state at that point. Go looks the peer up inside the
+/// function; the Rust split returns the key so `Device` can do the lookup, then
+/// continues with `consume_message_initiation_from`.
+pub struct InitiationPreamble {
+    pub peer_pk: NoisePublicKey,
+    hash: [u8; 32],
+    chain_key: [u8; 32],
+}
+
+/// `ConsumeMessageInitiation` up to (and including) the static-key decryption.
+pub fn initiation_preamble(dev: &dyn HandshakeDevice, msg: &MessageInitiation) -> Option<InitiationPreamble> {
     if msg.msg_type != MESSAGE_INITIATION_TYPE {
-        return false;
+        return None;
     }
 
     let mut hash = initial_hash();
@@ -329,10 +332,7 @@ pub fn consume_message_initiation(
     let mut chain_key = mix_key(&initial_chain_key(), &msg.ephemeral.0);
 
     // decrypt static key
-    let ss = match shared_secret(&dev.static_private_key(), &msg.ephemeral) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
+    let ss = shared_secret(&dev.static_private_key(), &msg.ephemeral).ok()?;
     let (ck, key) = kdf2(&chain_key, &ss);
     chain_key = ck;
     let peer_pk = match aead_open(&key, &[0u8; 12], &msg.static_, &hash) {
@@ -341,16 +341,24 @@ pub fn consume_message_initiation(
             k.0.copy_from_slice(&p);
             k
         }
-        _ => return false,
+        _ => return None,
     };
     hash = mix_hash(&hash, &msg.static_);
+    Some(InitiationPreamble { peer_pk, hash, chain_key })
+}
 
-    // lookup peer
-    if !peer_running {
-        return false;
-    }
-    if peer_pk != hs.remote_static {
-        // The caller does the real lookup; a mismatch means "no such peer".
+/// `ConsumeMessageInitiation` from the peer lookup onwards.
+pub fn consume_message_initiation_from(
+    _dev: &dyn HandshakeDevice,
+    msg: &MessageInitiation,
+    hs: &mut Handshake,
+    pre: InitiationPreamble,
+) -> bool {
+    let mut hash = pre.hash;
+    let mut chain_key = pre.chain_key;
+
+    if pre.peer_pk != hs.remote_static {
+        // The caller did the real lookup; a mismatch means "no such peer".
         return false;
     }
 
@@ -393,6 +401,23 @@ pub fn consume_message_initiation(
     set_zero(&mut hash);
     set_zero(&mut chain_key);
     true
+}
+
+/// `(device *Device) ConsumeMessageInitiation(msg) *Peer` — the Go shape, kept
+/// for tests: the caller must already have set `hs.remote_static`.
+pub fn consume_message_initiation(
+    dev: &dyn HandshakeDevice,
+    msg: &MessageInitiation,
+    hs: &mut Handshake,
+    peer_running: bool,
+) -> bool {
+    if !peer_running {
+        return false;
+    }
+    match initiation_preamble(dev, msg) {
+        Some(pre) => consume_message_initiation_from(dev, msg, hs, pre),
+        None => false,
+    }
 }
 
 /// `(device *Device) CreateMessageResponse(peer *Peer) (*MessageResponse, error)`
