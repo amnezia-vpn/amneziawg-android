@@ -1206,7 +1206,7 @@ impl Device {
     pub fn stats(&self) -> String {
         let mut out = String::new();
         let ident = self.static_identity.read().unwrap();
-        if ident.private_key.iter().any(|&b| b != 0) {
+        if !ident.private_key.iter().all(|&b| b == 0) {
             out.push_str(&format!("private_key={}\n", uapi::hex_encode(&ident.private_key)));
         }
         drop(ident);
@@ -1228,25 +1228,17 @@ impl Device {
         if s(&self.junk.max) != 0 {
             out.push_str(&format!("jmax={}\n", s(&self.junk.max)));
         }
-        if s(&self.paddings_init) != 0 {
-            out.push_str(&format!("s1={}\n", s(&self.paddings_init)));
+        for (name, v) in [("s1", &self.paddings_init), ("s2", &self.paddings_response), ("s3", &self.paddings_cookie), ("s4", &self.paddings_transport)] {
+            if s(v) != 0 {
+                out.push_str(&format!("{name}={}\n", s(v)));
+            }
         }
-        if s(&self.paddings_response) != 0 {
-            out.push_str(&format!("s2={}\n", s(&self.paddings_response)));
-        }
-        if s(&self.paddings_cookie) != 0 {
-            out.push_str(&format!("s3={}\n", s(&self.paddings_cookie)));
-        }
-        if s(&self.paddings_transport) != 0 {
-            out.push_str(&format!("s4={}\n", s(&self.paddings_transport)));
-        }
-        let ranges = [
+        for (name, r) in [
             ("h1", self.headers_init.load()),
             ("h2", self.headers_response.load()),
             ("h3", self.headers_cookie.load()),
             ("h4", self.headers_transport.load()),
-        ];
-        for (name, r) in ranges {
+        ] {
             if !r.is_zero() {
                 out.push_str(&format!("{name}={}\n", r.to_string_range()));
             }
@@ -1260,16 +1252,12 @@ impl Device {
             }
         }
         if let Some(key) = *self.header_protection.read().unwrap() {
-            out.push_str(&format!("header_protection_key={}\n", uapi::hex_encode(&key)));
+            if key.iter().any(|&b| b != 0) {
+                out.push_str(&format!("header_protection_key={}\n", uapi::hex_encode(&key)));
+            }
         }
         if !self.content_padding_addition.load().is_zero() {
             out.push_str(&format!("content_padding_addition={}\n", self.content_padding_addition.load().to_string_range()));
-        }
-        if self.random_trailers.load(Ordering::Relaxed) {
-            out.push_str("random_trailers=1\n");
-        }
-        if self.disable_cookies.load(Ordering::Relaxed) {
-            out.push_str("disable_cookies=1\n");
         }
         for (name, r) in [
             ("rekey_after_time", self.timings.rekey_after_time_sec.load()),
@@ -1282,15 +1270,17 @@ impl Device {
                 out.push_str(&format!("{name}={}\n", r.to_string_range()));
             }
         }
+        // Go's `boolf` always emits a value (0 or 1), unlike the `!= 0` guards.
+        out.push_str(&format!("random_trailers={}\n", u8::from(self.random_trailers.load(Ordering::Relaxed))));
+        out.push_str(&format!("disable_cookies={}\n", u8::from(self.disable_cookies.load(Ordering::Relaxed))));
 
         let peers: Vec<Arc<Peer>> = self.peers.read().unwrap().values().cloned().collect();
         let allowed = self.allowedips.read().unwrap();
         for peer in peers {
             out.push_str(&format!("public_key={}\n", uapi::hex_encode(&peer.public_key.0)));
+            // Go always serialises `preshared_key`, even when it is all zeroes.
             let psk = peer.handshake.lock().unwrap().preshared_key;
-            if psk.iter().any(|&b| b != 0) {
-                out.push_str(&format!("preshared_key={}\n", uapi::hex_encode(&psk)));
-            }
+            out.push_str(&format!("preshared_key={}\n", uapi::hex_encode(&psk)));
             out.push_str("protocol_version=1\n");
             let ep = peer.endpoint.lock().unwrap().val;
             if let Some(ep) = ep {
@@ -1309,7 +1299,6 @@ impl Device {
                 out.push_str(&format!("allowed_ip={prefix}\n"));
             }
         }
-        out.push('\n');
         out
     }
 

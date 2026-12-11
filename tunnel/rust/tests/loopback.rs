@@ -160,7 +160,6 @@ fn two_devices_talk() {
     let pkt2 = ipv4_packet([10, 0, 0, 2], [10, 0, 0, 1], b"pong from B");
     write_tun(&tun_b, &pkt2);
     let received = wait_read(&tun_a, &mut buf, Duration::from_secs(5));
-    eprintln!("DEBUG step5: received={received} expect={} first={:?}", pkt2.len(), &buf[..received.min(24)]);
     assert!(received > 0, "A did not receive the packet");
     assert_eq!(&buf[..received], &pkt2[..]);
 
@@ -183,6 +182,18 @@ fn two_devices_talk() {
 
     // 8) Version string is exported.
     assert!(VERSION.contains("rust"));
+
+    // 9) The uapi dump has the exact Go layout: `errno` is not part of
+    //    `IpcGetOperation`, `preshared_key` is always present, and the bool
+    //    flags are emitted even when false.
+    assert!(!cfg_a.ends_with("\n\n"), "dump must not end with a blank line");
+    assert!(cfg_a.contains(&format!("preshared_key={}\n", "00".repeat(32))));
+    assert!(cfg_a.contains("random_trailers=1\n"));
+    assert!(cfg_a.contains("disable_cookies=0\n"));
+    assert!(cfg_a.contains("protocol_version=1\n"));
+    assert!(cfg_a.contains("allowed_ip=0.0.0.0/0\n"));
+    assert!(cfg_a.contains("persistent_keepalive_interval=25\n") || cfg_a.contains("persistent_keepalive_interval=15\n"));
+    assert!(!cfg_a.contains("errno"), "errno belongs to the IPC framing, not the dump");
 
     drop(dev_a);
     drop(dev_b);
