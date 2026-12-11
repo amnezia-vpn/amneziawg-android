@@ -523,6 +523,34 @@ preshared_key=0f0e0d0c0b0a09080706050403020100f0e0d0c0b0a090807060504030201000\n
     }
 
     #[test]
+    fn transport_switches() {
+        // The Java side emits these two keys (see Interface.toAwgUserspaceString).
+        let cfg = parse_set("udp_over_tcp=1\n").expect("udp_over_tcp must parse");
+        assert!(cfg.transport.udp_over_tcp);
+        assert!(!cfg.transport.tcp_over_udp);
+        assert_eq!(cfg.transport.mode(), crate::transport::TransportMode::Tcp);
+        assert!(cfg.transport.validate().is_ok());
+
+        let cfg = parse_set("tcp_over_udp=1\n").expect("tcp_over_udp must parse");
+        assert!(cfg.transport.tcp_over_udp);
+        // Safe direction: no wire change.
+        assert_eq!(cfg.transport.mode(), crate::transport::TransportMode::Udp);
+
+        let cfg = parse_set("udp_over_tcp=0\n").expect("0 must parse as off");
+        assert!(!cfg.transport.udp_over_tcp);
+
+        // Both on is a configuration error, reported by validate().
+        let cfg = parse_set("udp_over_tcp=1\ntcp_over_udp=1\n").expect("syntax is valid");
+        assert!(cfg.transport.validate().is_err());
+
+        // Explicit mode wins and accepts the words the UI uses.
+        let cfg = parse_set("transportmode=tcp\n").expect("transportmode must parse");
+        assert_eq!(cfg.transport.mode(), crate::transport::TransportMode::Tcp);
+        assert!(parse_set("transportmode=sctp\n").is_err());
+        assert!(parse_set("udp_over_tcp=maybe\n").is_err());
+    }
+
+    #[test]
     fn hex_roundtrip() {
         let mut data = [0u8; 32];
         for (i, b) in data.iter_mut().enumerate() {

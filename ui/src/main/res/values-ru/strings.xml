@@ -272,4 +272,9 @@
     <string name="import_disclaimer">Убедитесь, что вы получили файл конфигурации в надёжном источнике.\n\nОфициальные сервисы Amnezia доступны только на сайте <a href="https://storage.googleapis.com/amnezia/amnezia.org">amnezia.org</a>\n</string>
     <string name="tunnel_status_connected">Подключено</string>
     <string name="tunnel_status_connecting">Подключение…</string>
+    <string name="tcp_over_udp">Режим TCP-over-UDP</string>
+    <string name="tcp_over_udp_summary">TCP-соединения приложений передаются внутри UDP-пакетов туннеля. Это обычный, безопасный режим.</string>
+    <string name="udp_over_tcp">Режим UDP-over-TCP</string>
+    <string name="udp_over_tcp_summary">Туннель заворачивается в TCP-соединение с отключённым алгоритмом Нейгла.</string>
+    <string name="udp_over_tcp_warning">Используйте с осторожностью.</string>
 </resources>
