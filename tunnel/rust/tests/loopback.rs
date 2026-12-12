@@ -169,17 +169,25 @@ fn two_devices_talk() {
     assert!(received > 0, "A did not receive the packet");
     assert_eq!(&buf[..received], &pkt2[..]);
 
-    // 6) Statistics report the handshake and byte counters.
-    let cfg_a = dev_a.device.stats();
+    // 6) Statistics report the handshake and byte counters. The timestamp is
+    // written by the receive thread when the response is consumed, so poll for
+    // it instead of assuming it is already visible here.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (cfg_a, hs_secs) = loop {
+        let dump = dev_a.device.stats();
+        let secs: u64 = dump
+            .lines()
+            .find_map(|l| l.strip_prefix("last_handshake_time_sec="))
+            .map(|v| v.trim().parse().unwrap_or(0))
+            .unwrap_or(0);
+        if secs > 1_600_000_000 || Instant::now() > deadline {
+            break (dump, secs);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
     assert!(cfg_a.contains(&format!("public_key={}", hex_encode(&b_pub))));
     assert!(cfg_a.contains("s1=32"), "uapi dump should reflect the obfuscation: {cfg_a}");
     assert!(cfg_a.contains("rx_bytes="));
-    let hs_secs: u64 = cfg_a
-        .lines()
-        .find_map(|l| l.strip_prefix("last_handshake_time_sec="))
-        .expect("handshake time")
-        .parse()
-        .unwrap();
     assert!(hs_secs > 1_600_000_000, "handshake timestamp looks wrong");
 
     // 7) Reconfigure live (rekey knobs + MAC-only change must not break the tunnel).

@@ -133,12 +133,22 @@ fn set_nodelay(stream: &TcpStream) -> std::io::Result<()> {
 /// One established framed stream: a reader thread feeds received datagrams into
 /// `on_datagram`, `send` writes frames.
 pub struct TcpLink {
-    stream: Arc<Mutex<TcpStream>>,
+    /// Read half. Only the reader thread touches it.
+    reader: Mutex<TcpStream>,
+    /// Write half. Kept separate from the read half: the reader thread parks in
+    /// `read` for up to the read timeout, and a sender must never wait for that.
+    writer: Mutex<TcpStream>,
     peer: SocketAddr,
     pub last_activity: Mutex<Instant>,
     pub frames_sent: AtomicU64,
     pub frames_received: AtomicU64,
     closed: AtomicBool,
+    /// Bytes of a frame that were read but do not form a whole frame yet.
+    ///
+    /// `read` hands whatever the kernel has; a frame can arrive split across
+    /// several segments. Those bytes have to survive until the rest arrives,
+    /// otherwise the stream desynchronises and the link is dropped.
+    partial: Mutex<Vec<u8>>,
 }
 
 impl TcpLink {
@@ -146,13 +156,16 @@ impl TcpLink {
         set_nodelay(&stream)?;
         stream.set_nonblocking(false)?;
         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let writer = stream.try_clone()?;
         Ok(Arc::new(TcpLink {
-            stream: Arc::new(Mutex::new(stream)),
+            reader: Mutex::new(stream),
+            writer: Mutex::new(writer),
             peer,
             last_activity: Mutex::new(Instant::now()),
             frames_sent: AtomicU64::new(0),
             frames_received: AtomicU64::new(0),
             closed: AtomicBool::new(false),
+            partial: Mutex::new(Vec::new()),
         }))
     }
 
@@ -167,7 +180,7 @@ impl TcpLink {
         let mut frame = Vec::with_capacity(4 + payload.len());
         frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         frame.extend_from_slice(payload);
-        let mut stream = self.stream.lock().unwrap();
+        let mut stream = self.writer.lock().unwrap();
         // `TCP_NODELAY` is already set, so this goes out as one write.
         stream.write_all(&frame)?;
         self.frames_sent.fetch_add(1, Ordering::Relaxed);
@@ -180,34 +193,63 @@ impl TcpLink {
         self.read_frame(buf)
     }
 
+    /// Read one frame, or `Ok(Some(0))` when nothing complete arrived before the
+    /// read timeout.
+    ///
+    /// The stream is a byte stream, not a message stream: a single `read` can
+    /// return half a header or half a payload. Whatever was read is kept in
+    /// `partial` and the next call resumes from there, so a timeout never eats
+    /// bytes and never desynchronises the framing.
     fn read_frame(&self, buf: &mut [u8]) -> std::io::Result<Option<usize>> {
-        let mut stream = self.stream.lock().unwrap();
-        let mut header = [0u8; 4];
-        match stream.read_exact(&mut header) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                return Ok(Some(0));
+        let mut partial = self.partial.lock().unwrap();
+        let mut stream = self.reader.lock().unwrap();
+        loop {
+            // Try to assemble a whole frame from what is already buffered.
+            if partial.len() >= 4 {
+                let len = u32::from_be_bytes([partial[0], partial[1], partial[2], partial[3]]) as usize;
+                if len == 0 || len > MAX_TCP_PAYLOAD {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad frame length"));
+                }
+                if len > buf.len() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame larger than buffer"));
+                }
+                if partial.len() >= 4 + len {
+                    buf[..len].copy_from_slice(&partial[4..4 + len]);
+                    partial.drain(..4 + len);
+                    self.frames_received.fetch_add(1, Ordering::Relaxed);
+                    *self.last_activity.lock().unwrap() = Instant::now();
+                    return Ok(Some(len));
+                }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(Some(0)),
-            Err(e) => return Err(e),
+            // Need more bytes. Read only what the current frame can still need:
+            // once the 4-byte prefix is in, the rest is `len` minus what we have.
+            let need = if partial.len() >= 4 {
+                let len = u32::from_be_bytes([partial[0], partial[1], partial[2], partial[3]]) as usize;
+                if len == 0 || len > MAX_TCP_PAYLOAD {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad frame length"));
+                }
+                (4 + len).saturating_sub(partial.len())
+            } else {
+                4 - partial.len()
+            };
+            let mut chunk = vec![0u8; need];
+            match stream.read(&mut chunk) {
+                Ok(0) => return Ok(None),
+                Ok(n) => partial.extend_from_slice(&chunk[..n]),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    // Keep what we have; the caller retries on the next loop.
+                    return Ok(Some(0));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
         }
-        let len = u32::from_be_bytes(header) as usize;
-        if len == 0 || len > MAX_TCP_PAYLOAD {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad frame length"));
-        }
-        if len > buf.len() {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "frame larger than buffer"));
-        }
-        stream.read_exact(&mut buf[..len])?;
-        self.frames_received.fetch_add(1, Ordering::Relaxed);
-        *self.last_activity.lock().unwrap() = Instant::now();
-        Ok(Some(len))
     }
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::Relaxed);
-        let _ = self.stream.lock().unwrap().shutdown(std::net::Shutdown::Both);
+        let _ = self.writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
+        let _ = self.reader.lock().unwrap().shutdown(std::net::Shutdown::Both);
     }
 
     pub fn is_closed(&self) -> bool {
@@ -408,17 +450,17 @@ mod tests {
     fn nodelay_is_enabled_on_both_ends() {
         // A real pair of transports: the server accepts, the client dials via
         // `link_for`. Both sides must end up with Nagle disabled.
-        let server = TcpTransport::open(0).unwrap();
-        let addr: SocketAddr = format!("127.0.0.1:{}", server.port).parse().unwrap();
+        // `TcpTransport::open` makes the listener non-blocking for the accept
+        // loop, so park a plain blocking listener here instead: this test is
+        // about `TCP_NODELAY` on both ends, not about the accept loop.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr: SocketAddr = listener.local_addr().unwrap();
 
         let handle = std::thread::spawn(move || {
-            // Mirror what `accept_loop` does, without a Device.
-            let l = server.listener.lock().unwrap();
-            let listener = l.as_ref().unwrap();
             let (stream, peer) = listener.accept().unwrap();
             let link = TcpLink::new(stream, peer).unwrap();
             // Read it back through the link's own socket, after `new` set it.
-            let nag = link.stream.lock().unwrap().nodelay().unwrap();
+            let nag = link.reader.lock().unwrap().nodelay().unwrap();
             link.send(b"hello").unwrap();
             std::thread::sleep(Duration::from_millis(300));
             nag
@@ -430,15 +472,85 @@ mod tests {
         // Wait for the greeting frame.
         let mut got = 0;
         for _ in 0..50 {
-            if let Ok(Some(n)) = link.read_frame_inner(&mut buf) {
-                got = n;
-                break;
+            match link.read_frame_inner(&mut buf) {
+                // `Some(0)` means "nothing complete yet", not "frame of zero
+                // bytes": keep waiting instead of asserting on the timeout.
+                Ok(Some(0)) | Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                Ok(Some(n)) => {
+                    got = n;
+                    break;
+                }
+                Ok(None) => panic!("link closed before the greeting"),
             }
-            std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(got, 5, "server greeting must arrive as one frame");
         assert_eq!(&buf[..got], b"hello");
         assert!(handle.join().unwrap(), "accept path must set TCP_NODELAY");
+    }
+
+    #[test]
+    fn a_frame_split_across_reads_survives_the_timeout() {
+        // Regression: `read_frame` used to call `read_exact` on a socket with a
+        // read timeout, so a frame that arrived in pieces lost the bytes that
+        // had already been read and the whole stream desynchronised. The seeded
+        // flake in the loopback test (`A->B failed over the TCP transport`) was
+        // exactly this, so a frame delivered in three pieces must still arrive
+        // intact and the next frame must still line up.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let write_end = std::net::TcpStream::connect(addr).unwrap();
+        let (read_end, _) = listener.accept().unwrap();
+        let link = TcpLink::new(read_end, addr).unwrap();
+
+        let payload = b"fragmented frame payload";
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        frame.extend_from_slice(payload);
+
+        // Write the prefix, then a gap longer than the 500 ms read timeout, then
+        // the rest, so the reader is forced to time out mid-frame.
+        let mut w = &write_end;
+        w.write_all(&frame[..2]).unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+        let mut buf = vec![0u8; 256];
+        assert_eq!(link.read_frame(&mut buf).unwrap(), Some(0), "a partial frame must not be reported as complete");
+        w.write_all(&frame[2..9]).unwrap();
+        std::thread::sleep(Duration::from_millis(700));
+        assert_eq!(link.read_frame(&mut buf).unwrap(), Some(0), "still incomplete");
+        w.write_all(&frame[9..]).unwrap();
+
+        let mut got = 0;
+        for _ in 0..50 {
+            match link.read_frame(&mut buf).unwrap() {
+                Some(0) => std::thread::sleep(Duration::from_millis(10)),
+                Some(n) => {
+                    got = n;
+                    break;
+                }
+                None => panic!("link closed mid-frame"),
+            }
+        }
+        assert_eq!(got, payload.len(), "the split frame must be reassembled");
+        assert_eq!(&buf[..got], payload);
+
+        // And the stream must still be aligned for the frame that follows.
+        let next = b"second";
+        let mut f2 = Vec::new();
+        f2.extend_from_slice(&(next.len() as u32).to_be_bytes());
+        f2.extend_from_slice(next);
+        w.write_all(&f2).unwrap();
+        let mut got2 = 0;
+        for _ in 0..50 {
+            match link.read_frame(&mut buf).unwrap() {
+                Some(0) => std::thread::sleep(Duration::from_millis(10)),
+                Some(n) => {
+                    got2 = n;
+                    break;
+                }
+                None => panic!("link closed after the split frame"),
+            }
+        }
+        assert_eq!(&buf[..got2], next, "framing must stay aligned after a split frame");
     }
 
 }
