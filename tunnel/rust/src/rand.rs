@@ -29,6 +29,19 @@ impl Pool {
     }
 }
 
+#[cfg(target_os = "android")]
+mod sys {
+    use std::os::raw::{c_int, c_void};
+
+    // The crate deliberately has no dependencies (it builds with `--offline`
+    // and has to cross-compile cheaply for four ABIs), so `getrandom(2)` is
+    // declared here instead of pulling in the `libc` crate. The signature is
+    // the one bionic exposes for API 23+, and `minSdk` is 24.
+    extern "C" {
+        pub fn getrandom(buf: *mut c_void, buflen: usize, flags: c_int) -> isize;
+    }
+}
+
 fn os_fill(dst: &mut [u8]) {
     #[cfg(target_os = "android")]
     {
@@ -36,7 +49,11 @@ fn os_fill(dst: &mut [u8]) {
             // getrandom(2) is available since Android 6.0 (API 23).
             let mut off = 0;
             while off < dst.len() {
-                let n = libc::getrandom(dst[off..].as_mut_ptr() as *mut _, dst.len() - off, 0);
+                let n = sys::getrandom(
+                    dst[off..].as_mut_ptr() as *mut _,
+                    dst.len() - off,
+                    0,
+                );
                 if n <= 0 {
                     break;
                 }
