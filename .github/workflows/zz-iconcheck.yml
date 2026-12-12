@@ -5,6 +5,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          submodules: recursive
       - name: build and inspect
         run: |
           set +e
@@ -17,12 +19,14 @@ jobs:
           chmod +x ./gradlew
           ./gradlew --no-daemon assembleDebug > g.log 2>&1
           rc=$?
-          APK=$(find . -name "*.apk" -not -name "*unaligned*" | head -1)
+          APK=$(find . -name "*.apk" | head -1)
           AAPT2=$(find $S/build-tools -name aapt2 | sort | tail -1)
-          echo "::error::BUILD rc=$rc apk=$APK aapt2=$AAPT2"
+          echo "::error::BUILD rc=$rc apk=$APK"
           if [ -n "$APK" ]; then
-            unzip -l "$APK" | grep -E "mipmap|ic_launcher" | head -20 > u.txt
+            unzip -l "$APK" | awk '{print $4}' | grep -E "mipmap" | head -12 > u.txt
             echo "::warning::ZIP :: $(tr '\n' '~' < u.txt | head -c 900)"
-            [ -n "$AAPT2" ] && "$AAPT2" dump resources "$APK" > res.txt 2>&1
-            echo "::warning::RES :: $(grep -cE 'mipmap' res.txt 2>/dev/null) mipmap lines; $(grep -E 'ic_launcher' res.txt 2>/dev/null | head -8 | tr '\n' '~' | head -c 700)"
+            "$AAPT2" dump resources "$APK" > res.txt 2>&1
+            echo "::warning::RES :: $(grep -E 'ic_launcher' res.txt | head -10 | tr '\n' '~' | head -c 800)"
+          else
+            echo "::warning::ERR :: $(sed -n '/What went wrong/,/^\* Try/p' g.log | head -14 | tr '\n' '~' | head -c 900)"
           fi
