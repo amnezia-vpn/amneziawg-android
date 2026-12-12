@@ -56,7 +56,7 @@ impl Drop for TunSocket {
         // number for an unrelated socket, and closing it would break that one.
         let fd = self.fd.swap(-1, Ordering::AcqRel);
         if fd >= 0 {
-            unsafe { close(fd) }
+            unsafe { close(fd) };
         }
     }
 }
