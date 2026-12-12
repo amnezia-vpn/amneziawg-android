@@ -86,12 +86,18 @@ export "${CARGO_TARGET_ENV}=${LINKER}"
 
 echo "awg-tunnel: building ${RUST_TARGET} with ${LINKER}"
 
-# `--offline` keeps CI hermetic; the crate has no dependencies.
+# The engine is the vendored `awgtun` crate (a BoringTun fork with the
+# AmneziaWG extensions), so this build has third-party dependencies. Gradle
+# runs CMake once per ABI, in parallel: let cargo lock the shared build
+# directory itself instead of racing the other ABIs over it.
+CARGO_FLAGS="--release --target ${RUST_TARGET}"
+if [ -n "${AWG_CARGO_OFFLINE:-}" ]; then
+    CARGO_FLAGS="${CARGO_FLAGS} --offline"
+fi
+
 "${CARGO}" build \
     --manifest-path "${SRC_DIR}/Cargo.toml" \
-    --release \
-    --target "${RUST_TARGET}" \
-    --offline
+    ${CARGO_FLAGS}
 
 mkdir -p "${DESTDIR}"
 cp "${SRC_DIR}/target/${RUST_TARGET}/release/libawg_tunnel.so" "${DESTDIR}/libawg_tunnel.so"

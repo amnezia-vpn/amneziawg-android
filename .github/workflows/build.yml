@@ -161,23 +161,18 @@ jobs:
         shell: bash
         working-directory: tunnel/rust
         run: |
-          # Cheap signal before the multi-ABI Android build: the crate has no
-          # dependencies, so this stays fast. The report is written to a file and
-          # echoed as an annotation so a failure is readable in the run summary,
-          # not only in the (separately hosted) raw log.
+          # Cheap signal before the multi-ABI Android build. The report is
+          # written to a file and echoed as an annotation so a failure is
+          # readable in the run summary, not only in the (separately hosted)
+          # raw log.
           set -uo pipefail
-          # The integration tests open real sockets, spawn threads and talk over
-          # loopback; running them concurrently with each other and with the
-          # unit tests makes them contend for the same ephemeral ports, which
-          # showed up as an intermittent lost handshake on 4-core runners.
-          # Split the run: unit tests (fast, parallel-safe) first, then the
-          # loopback suite single-threaded.
+          # The engine is the vendored `awgtun` crate, so the build has real
+          # dependencies now; they come from the registry rather than a
+          # committed vendor tree. The engine's own test suite is not re-run
+          # here - it is upstream's - so this only exercises our JNI crate.
           : > cargo-test.log
           status=0
-          cargo test --offline --lib >> cargo-test.log 2>&1 || status=$?
-          if [ "${status}" -eq 0 ]; then
-            cargo test --offline --test loopback -- --test-threads=1 >> cargo-test.log 2>&1 || status=$?
-          fi
+          cargo test --lib >> cargo-test.log 2>&1 || status=$?
           tail -n 40 cargo-test.log
           if [ "${status}" -ne 0 ]; then
             {

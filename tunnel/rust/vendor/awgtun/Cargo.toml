@@ -1,0 +1,56 @@
+[package]
+name = "awgtun"
+version = "0.12.0"
+edition = "2018"
+license = "BSD-3-Clause"
+description = "AmneziaWG 2.0/3.0/3.1 and WireGuard in Rust: BoringTun's protocol core with the AmneziaWG extensions of amneziawg-go"
+publish = false
+readme = "README.upstream.md"
+
+# Vendored from https://github.com/AYastrebov/awgtun (BSD-3-Clause), itself a
+# fork of cloudflare/boringtun. Local changes, all made for this app, are
+# marked with an "Android:" comment:
+#   * `target_os = "android"` counted as Linux throughout the device layer
+#   * the MTU is supplied by the embedder for a VpnService fd, since Android's
+#     tun device has no name to look up
+#   * `Device::apply_uapi`, `socket_fds` and `listen_port` for the JNI bridge
+#   * `tcp_over_udp` / `udp_over_tcp` accepted and ignored: the GUI emits them
+#     on every config and this implementation is plain UDP
+#   * `nix` is no longer used outside macOS, so it is not needed on Android
+
+[features]
+default = []
+# The device layer (tun + UDP sockets + UAPI socket). The JNI bridge uses it.
+device = ["socket2", "thiserror"]
+mock-instant = ["mock_instant"]
+
+[dependencies]
+base64 = "0.23"
+hex = "0.4"
+untrusted = "0.9.0"
+libc = "0.2"
+parking_lot = "0.13"
+portable-atomic = { version = "1.13.1", features = ["fallback"] }
+tracing = "0.1.40"
+ip_network = "0.4.1"
+ip_network_table = "0.2.0"
+ring = "0.17"
+subtle = "2.6"
+x25519-dalek = { version = "3.0", features = [
+    "getrandom",
+    "reusable_secrets",
+    "static_secrets",
+] }
+getrandom = "0.4"
+chacha20 = "0.10"
+chacha20poly1305 = "0.11"
+aead = "0.6"
+blake2 = "0.11"
+hmac = "0.13"
+mock_instant = { version = "0.6", optional = true }
+socket2 = { version = "0.6", features = ["all"], optional = true }
+thiserror = { version = "2", optional = true }
+
+[lib]
+name = "awgtun"
+crate-type = ["rlib"]

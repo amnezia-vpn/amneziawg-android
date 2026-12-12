@@ -2,7 +2,7 @@
 name = "awg-tunnel"
 version = "3.1.4"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.85"
 license = "Apache-2.0"
 description = "AmneziaWG userspace tunnel core in Rust (JNI backend for the Android GUI)"
 publish = false
@@ -12,9 +12,13 @@ name = "awg_tunnel"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
+# The AmneziaWG engine: a BoringTun fork with the amneziawg-go extensions.
+# Vendored so the Android build stays reproducible and `--offline` works once
+# the registry cache is primed.
+awgtun = { path = "vendor/awgtun", default-features = false, features = ["device"] }
 
 [features]
-# Print tunnel diagnostics to stderr (host builds); Android always logs to logcat.
+# Kept for the Gradle call site; diagnostics always go to logcat on Android.
 verbose-log = []
 
 [profile.release]

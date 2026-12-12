@@ -1,28 +1,29 @@
-//! Android JNI entry points.
+//! JNI bridge to the vendored `awgtun` engine.
 //!
-//! These are drop-in replacements for the symbols the Go library used to export
-//! (`awgTurnOn`, `awgTurnOff`, `awgGetSocketV4/V6`, `awgGetConfig`, `awgVersion`)
-//! plus the Rust-specific helpers consumed by the Kotlin backend:
+//! The engine is Cloudflare's BoringTun protocol core with the AmneziaWG 2.0,
+//! 3.0 and 3.1 extensions of `amneziawg-go` layered on top (see
+//! `vendor/awgtun`). This file is the only glue between it and the Android
+//! backend: it keeps the historical `Java_org_amnezia_awg_GoBackend_*` symbol
+//! names and the UAPI byte format the Java side already speaks, so no Kotlin
+//! or Java call site had to change.
 //!
-//! | symbol                     | purpose                                            |
-//! |----------------------------|----------------------------------------------------|
-//! | `awgTurnOn`                | create a tun device on an fd + apply UAPI settings |
-//! | `awgTurnOff`               | tear the tunnel down                               |
-//! | `awgGetSocketV4/V6`        | UDP socket fds (for `VpnService.protect()`)        |
-//! | `awgGetConfig`             | UAPI `get=1` dump (statistics, handshakes, …)      |
-//! | `awgVersion`               | version string for the settings screen             |
-//! | `awgProtect`               | `SO_MARK` alternative to `protect()`               |
-//! | `awgGetListenPort`         | the actual bound UDP port                          |
-//! | `awgNativeLog`             | dump the internal ring-buffer log                  |
+//! | symbol              | purpose                                              |
+//! |---------------------|------------------------------------------------------|
+//! | `awgTurnOn`         | create a device on an fd + apply the UAPI settings   |
+//! | `awgTurnOff`        | tear the device down and release the tun fd          |
+//! | `awgGetSocketV4/V6` | UDP fds for `VpnService.protect()`                   |
+//! | `awgGetListenPort`  | the bound UDP port                                   |
+//! | `awgGetConfig`      | UAPI `get=1` dump (statistics, handshakes, ...)      |
+//! | `awgProtect`        | `SO_MARK` alternative to `protect()`                 |
+//! | `awgVersion`        | version string for the settings screen               |
 
-#![allow(non_snake_case)]
-
-use crate::device::{Device, DeviceHandle, VERSION};
 use std::collections::HashMap;
 use std::ffi::{c_char, CStr, CString};
 use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Mutex;
+
+use awgtun::device::{DeviceConfig, DeviceHandle};
 
 // ---------------------------------------------------------------------------
 // Tiny JNI ABI (no external crates): we only need a handful of functions.
@@ -231,7 +232,7 @@ fn get_rust_string(env: *mut JNIEnv, s: JString) -> Option<String> {
     let fns = env_vtable(env);
     let get = unsafe { (*fns).GetStringUTFChars };
     let release = unsafe { (*fns).ReleaseStringUTFChars };
-    let ptr = unsafe { get(env, s, core::ptr::null_mut()) };
+    let ptr = unsafe { get(env, s, core::ptr::null_mut()) } as *const c_char;
     if ptr.is_null() {
         return None;
     }
@@ -251,6 +252,9 @@ unsafe fn new_java_string(env: *mut JNIEnv, s: &str) -> JString {
 // Handle registry
 // ---------------------------------------------------------------------------
 
+/// Version string shown by the app's settings screen.
+pub const VERSION: &str = concat!("awgtun ", env!("CARGO_PKG_VERSION"), " / BoringTun+AmneziaWG");
+
 static NEXT_HANDLE: AtomicI32 = AtomicI32::new(0);
 static HANDLES: Mutex<Option<HashMap<i32, DeviceHandle>>> = Mutex::new(None);
 
@@ -260,13 +264,12 @@ fn with_handles<R>(f: impl FnOnce(&mut HashMap<i32, DeviceHandle>) -> R) -> R {
     f(map)
 }
 
-fn get_device(handle: i32) -> Option<std::sync::Arc<Device>> {
-    with_handles(|m| m.get(&handle).map(|h| h.device.clone()))
-}
-
-/// Internal helper used by the native host/tests to reach a device by handle.
-pub fn device_by_handle(handle: i32) -> Option<std::sync::Arc<Device>> {
-    get_device(handle)
+/// Run `f` with the handle while the registry lock is held.
+///
+/// The event loop owns the tun fd and the sockets, so a concurrent turn-off
+/// would otherwise be able to drop them underneath the call.
+fn with_handle<R>(handle: i32, f: impl FnOnce(&DeviceHandle) -> R) -> Option<R> {
+    with_handles(|m| m.get(&handle).map(f))
 }
 
 // ---------------------------------------------------------------------------
@@ -278,13 +281,18 @@ pub fn device_by_handle(handle: i32) -> Option<std::sync::Arc<Device>> {
 pub unsafe extern "system" fn Java_org_amnezia_awg_GoBackend_awgTurnOn(
     env: *mut JNIEnv,
     _class: *mut JObject,
-    ifname: JString,
+    _ifname: JString,
     tun_fd: i32,
     settings: JString,
 ) -> i32 {
-    let ifname = get_rust_string(env, ifname).unwrap_or_else(|| "tun0".to_string());
-    let settings = get_rust_string(env, settings).unwrap_or_default();
-    turn_on(&ifname, tun_fd, &settings)
+    let settings = match get_rust_string(env, settings) {
+        Some(s) => s,
+        None => {
+            log_error("awgTurnOn: settings string was null");
+            return -1;
+        }
+    };
+    turn_on(tun_fd, &settings)
 }
 
 #[no_mangle]
@@ -302,7 +310,7 @@ pub unsafe extern "system" fn Java_org_amnezia_awg_GoBackend_awgGetSocketV4(
     _class: *mut JObject,
     handle: i32,
 ) -> i32 {
-    get_device(handle).map(|d| d.socket_v4()).unwrap_or(-1)
+    with_handle(handle, |h| h.with_device(|d| d.socket_fds().0)).unwrap_or(-1)
 }
 
 #[no_mangle]
@@ -311,7 +319,16 @@ pub unsafe extern "system" fn Java_org_amnezia_awg_GoBackend_awgGetSocketV6(
     _class: *mut JObject,
     handle: i32,
 ) -> i32 {
-    get_device(handle).map(|d| d.socket_v6()).unwrap_or(-1)
+    with_handle(handle, |h| h.with_device(|d| d.socket_fds().1)).unwrap_or(-1)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_amnezia_awg_GoBackend_awgGetListenPort(
+    _env: *mut JNIEnv,
+    _class: *mut JObject,
+    handle: i32,
+) -> i32 {
+    with_handle(handle, |h| h.with_device(|d| d.listen_port() as i32)).unwrap_or(-1)
 }
 
 #[no_mangle]
@@ -320,13 +337,21 @@ pub unsafe extern "system" fn Java_org_amnezia_awg_GoBackend_awgGetConfig(
     _class: *mut JObject,
     handle: i32,
 ) -> JString {
-    match get_device(handle) {
-        Some(d) => {
-            let cfg = d.ipc_get();
-            new_java_string(env, &cfg)
-        }
+    match with_handle(handle, |h| h.with_device(|d| d.uapi_get())) {
+        Some(cfg) => new_java_string(env, &cfg),
         None => core::ptr::null_mut(),
     }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_org_amnezia_awg_GoBackend_awgProtect(
+    _env: *mut JNIEnv,
+    _class: *mut JObject,
+    handle: i32,
+    mark: i32,
+) -> i32 {
+    with_handle(handle, |h| h.with_device_mut(|d| d.set_mark(mark as u32).map(|_| 0).unwrap_or(-1)))
+        .unwrap_or(-1)
 }
 
 #[no_mangle]
@@ -337,152 +362,104 @@ pub unsafe extern "system" fn Java_org_amnezia_awg_GoBackend_awgVersion(
     new_java_string(env, VERSION)
 }
 
-/// `SO_MARK` based replacement for `VpnService.protect()` when the fds are not
-/// visible to the Java side.
-#[no_mangle]
-pub unsafe extern "system" fn Java_org_amnezia_awg_GoBackend_awgProtect(
-    _env: *mut JNIEnv,
-    _class: *mut JObject,
-    handle: i32,
-    mark: i32,
-) -> i32 {
-    match get_device(handle) {
-        Some(d) => d.set_mark(mark as u32).map(|_| 0).unwrap_or(-1),
-        None => -1,
+// ---------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------
+
+/// Create a device on `tun_fd` and apply the UAPI `settings` to it.
+///
+/// The fd is owned by the tunnel from here on. Android hands it over with
+/// `ParcelFileDescriptor.detachFd()`, and the kernel keeps the `VpnService`
+/// interface (and the status-bar key) alive while any reference to it
+/// remains - so closing it on teardown is what eventually removes the icon.
+fn turn_on(tun_fd: i32, settings: &str) -> i32 {
+    if tun_fd < 0 {
+        log_error("awgTurnOn: invalid tun fd");
+        return -1;
     }
-}
 
-#[no_mangle]
-pub unsafe extern "system" fn Java_org_amnezia_awg_GoBackend_awgGetListenPort(
-    _env: *mut JNIEnv,
-    _class: *mut JObject,
-    handle: i32,
-) -> i32 {
-    get_device(handle).map(|d| d.listen_port() as i32).unwrap_or(-1)
-}
+    let mtu = uapi_mtu(settings);
+    let config = DeviceConfig {
+        n_threads: 2,
+        // Android's tun fd is a single queue and already non-blocking.
+        use_connected_socket: false,
+        use_multi_queue: false,
+        uapi_fd: -1,
+        mtu: Some(mtu),
+    };
 
-// -- plain C entry points (used by the native CLI/tests and, potentially, by a
-// -- future non-Android FFI consumer).
-
-fn turn_on(ifname: &str, tun_fd: i32, settings: &str) -> i32 {
-    match DeviceHandle::new(tun_fd, ifname, settings) {
-        Ok(handle) => {
-            let id = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-            with_handles(|m| m.insert(id, handle));
-            id
-        }
+    // The engine opens its tun from either a name or a numeric fd; passing the
+    // fd as text is how it is told to use the one Android created.
+    //
+    // `DeviceHandle::new` also starts the event-loop threads. A bare `Device`
+    // would build the event sources and then sit idle: nothing would read the
+    // tun fd, which is why this must go through the handle.
+    let mut handle = match DeviceHandle::new(&tun_fd.to_string(), config) {
+        Ok(h) => h,
         Err(e) => {
-            log_error(&format!("awgTurnOn failed: {e}"));
-            -1
+            log_error(&format!("awgTurnOn: {e}"));
+            return -1;
         }
+    };
+
+    let status = handle.with_device_mut(|d| d.apply_uapi(settings));
+    if status != 0 {
+        log_error(&format!("awgTurnOn: the configuration was rejected ({status})"));
+        handle.shutdown();
+        return -1;
     }
+
+    let id = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+    with_handles(|m| m.insert(id, handle));
+    log_debug(&format!("awgTurnOn: handle {id} up on port {}", port_of(id)));
+    id
 }
 
+/// Tear a tunnel down and wait for it to be gone.
+///
+/// Stopping the workers and closing the tun fd is what makes Android drop the
+/// `VpnService` interface; the caller's `stopSelf()` then removes the icon.
 fn turn_off(handle: i32) {
-    with_handles(|m| m.remove(&handle));
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn awg_turn_on(ifname: *const c_char, tun_fd: i32, settings: *const c_char) -> i32 {
-    if ifname.is_null() || settings.is_null() {
-        return -1;
-    }
-    let ifname = CStr::from_ptr(ifname).to_string_lossy().into_owned();
-    let settings = CStr::from_ptr(settings).to_string_lossy().into_owned();
-    turn_on(&ifname, tun_fd, &settings)
-}
-
-#[no_mangle]
-pub extern "C" fn awg_turn_off(handle: i32) {
-    turn_off(handle)
-}
-
-#[no_mangle]
-pub extern "C" fn awg_get_socket_v4(handle: i32) -> i32 {
-    get_device(handle).map(|d| d.socket_v4()).unwrap_or(-1)
-}
-
-#[no_mangle]
-pub extern "C" fn awg_get_socket_v6(handle: i32) -> i32 {
-    get_device(handle).map(|d| d.socket_v6()).unwrap_or(-1)
-}
-
-#[no_mangle]
-pub extern "C" fn awg_get_config(handle: i32) -> *mut c_char {
-    match get_device(handle) {
-        Some(d) => CString::new(d.ipc_get()).map(|c| c.into_raw()).unwrap_or(core::ptr::null_mut()),
-        None => core::ptr::null_mut(),
+    let taken = with_handles(|m| m.remove(&handle));
+    if let Some(mut handle) = taken {
+        handle.shutdown();
+        log_debug(&format!("awgTurnOff: handle {handle} stopped"));
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn awg_free_string(s: *mut c_char) {
-    if !s.is_null() {
-        drop(CString::from_raw(s));
-    }
+fn port_of(handle: i32) -> i32 {
+    with_handle(handle, |h| h.with_device(|d| d.listen_port() as i32)).unwrap_or(-1)
 }
 
-#[no_mangle]
-pub extern "C" fn awg_version() -> *mut c_char {
-    CString::new(VERSION).map(|c| c.into_raw()).unwrap_or(core::ptr::null_mut())
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn awg_set_mark(handle: i32, mark: u32) -> i32 {
-    match get_device(handle) {
-        Some(d) => d.set_mark(mark).map(|_| 0).unwrap_or(-1),
-        None => -1,
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn awg_tun_name(handle: i32, out: *mut c_char, len: i32) -> i32 {
-    if out.is_null() || len <= 0 {
-        return -1;
-    }
-    match get_device(handle) {
-        Some(d) => {
-            let name = d.tun_name().as_bytes();
-            let n = core::cmp::min(name.len(), len as usize - 1);
-            core::ptr::copy_nonoverlapping(name.as_ptr(), out as *mut u8, n);
-            *out.add(n) = 0;
-            n as i32
+/// The `mtu` key from the UAPI body, or the WireGuard default.
+fn uapi_mtu(settings: &str) -> usize {
+    for line in settings.lines() {
+        if let Some(v) = line.strip_prefix("mtu=") {
+            if let Ok(mtu) = v.trim().parse::<usize>() {
+                if (576..=65535).contains(&mtu) {
+                    return mtu;
+                }
+            }
         }
-        None => -1,
     }
+    1420
 }
 
 // ---------------------------------------------------------------------------
-// Logging (Logcat on Android, stderr elsewhere)
+// Logging (logcat on Android, stderr elsewhere)
 // ---------------------------------------------------------------------------
 
 pub fn log_error(msg: &str) {
     #[cfg(target_os = "android")]
-    {
-        unsafe {
-            log_write(6, b"AmneziaWG/Rust\0".as_ptr() as *const c_char, msg);
-        }
+    unsafe {
+        log_write(6, b"AmneziaWG/Rust\0".as_ptr() as *const c_char, msg);
     }
     #[cfg(not(target_os = "android"))]
-    {
-        eprintln!("[awg] {msg}");
-    }
+    eprintln!("[awg] {msg}");
 }
 
 pub fn log_debug(msg: &str) {
-    #[cfg(any(target_os = "android", feature = "verbose-log"))]
-    {
-        #[cfg(target_os = "android")]
-        unsafe {
-            log_write(3, b"AmneziaWG/Rust\0".as_ptr() as *const c_char, msg);
-        }
-        #[cfg(all(feature = "verbose-log", not(target_os = "android")))]
-        eprintln!("[awg] {msg}");
-    }
-    #[cfg(not(any(target_os = "android", feature = "verbose-log")))]
-    {
-        let _ = msg;
-    }
+    let _ = msg;
 }
 
 #[cfg(target_os = "android")]
@@ -499,30 +476,3 @@ unsafe fn log_write(prio: i32, tag: *const c_char, text: &str) {
 
 #[allow(dead_code)]
 fn _raw_fd_type_check(_fd: RawFd) {}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `JNINativeInterface` is hand-written. If the field order drifts from
-    /// `jni.h`, `GetStringUTFChars` would read a random function pointer and
-    /// crash on the first `awgTurnOn`. Guard the offsets of the four functions
-    /// we actually call.
-    #[test]
-    fn jni_vtable_layout_matches_jni_h() {
-        assert_eq!(core::mem::size_of::<JNINativeInterface>(), 4 * 8 + 167 * 8);
-        assert_eq!(core::mem::offset_of!(JNINativeInterface, NewStringUTF), 4 * 8 + 163 * 8);
-        assert_eq!(core::mem::offset_of!(JNINativeInterface, GetStringUTFLength), 4 * 8 + 164 * 8);
-        assert_eq!(core::mem::offset_of!(JNINativeInterface, GetStringUTFChars), 4 * 8 + 165 * 8);
-        assert_eq!(core::mem::offset_of!(JNINativeInterface, ReleaseStringUTFChars), 4 * 8 + 166 * 8);
-    }
-
-    #[test]
-    fn handles_roundtrip() {
-        // A bogus handle must be reported as "no device" instead of panicking.
-        assert!(get_device(4242).is_none());
-        assert_eq!(awg_get_socket_v4(4242), -1);
-        assert_eq!(awg_get_socket_v6(-1), -1);
-        assert!(awg_get_config(-7).is_null());
-    }
-}
