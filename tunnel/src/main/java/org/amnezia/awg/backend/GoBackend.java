@@ -53,10 +53,18 @@ public final class GoBackend implements Backend {
     @Nullable private static AlwaysOnCallback alwaysOnCallback;
     private static GhettoCompletableFuture<VpnService> vpnService = new GhettoCompletableFuture<>();
     private final Context context;
-    @Nullable private Config currentConfig;
-    @Nullable private Tunnel currentTunnel;
-    private int currentTunnelHandle = -1;
-    @Nullable private Thread statusThread;
+    /**
+     * The tunnel state is read from the GUI thread, the status thread, the
+     * service callbacks and the coroutine that changes the state, so these
+     * fields are volatile: without it a reader can see a stale tunnel as UP
+     * (or a stale handle as live) and a teardown request is ignored as a
+     * no-op. {@link #stateLock} makes the read-modify-write of the trio atomic.
+     */
+    @Nullable private volatile Config currentConfig;
+    @Nullable private volatile Tunnel currentTunnel;
+    private volatile int currentTunnelHandle = -1;
+    private final Object stateLock = new Object();
+    @Nullable private volatile Thread statusThread;
     @Nullable private StatusCallback statusCallback;
 
     /**
@@ -318,8 +326,14 @@ public final class GoBackend implements Backend {
                     setStateInternal(originalTunnel, originalConfig, State.UP);
                 throw e;
             }
-        } else if (state == State.DOWN && tunnel == currentTunnel) {
-            setStateInternal(tunnel, null, State.DOWN);
+        } else if (state == State.DOWN) {
+            // Tear down whatever is up, not only if `tunnel` happens to be the
+            // current one: that identity check races with the UI, and a request
+            // ignored because the tunnel object was replaced leaves the
+            // interface - and the status-bar key - running.
+            final Tunnel runningTunnel = currentTunnel;
+            if (runningTunnel != null)
+                setStateInternal(runningTunnel, null, State.DOWN);
         }
         return getState(tunnel);
     }
@@ -436,20 +450,26 @@ public final class GoBackend implements Backend {
 
             launchStatusJob();
         } else {
-            if (currentTunnelHandle == -1) {
-                Log.w(TAG, "Tunnel already down");
-                return;
+            final int handleToClose;
+            synchronized (stateLock) {
+                handleToClose = currentTunnelHandle;
+                currentTunnel = null;
+                currentConfig = null;
+                currentTunnelHandle = -1;
             }
+            // Outside the lock: both touch native and the status thread, and
+            // neither may run while the state is being read elsewhere.
             stopStatusJob();
-            int handleToClose = currentTunnelHandle;
-            currentTunnel = null;
-            currentTunnelHandle = -1;
-            currentConfig = null;
-            // Closes the TUN fd and joins the worker threads before returning,
-            // so the interface is gone by the time the service is stopped.
-            awgTurnOff(handleToClose);
-            // The service is asked to stop after the native side is down; if it
-            // was never started (Always-On) the platform stops it by intent.
+            if (handleToClose == -1)
+                Log.w(TAG, "Native tunnel already down; stopping the service anyway");
+            else
+                // Closes the TUN fd and joins the worker threads before
+                // returning, so the interface is gone by the time the service
+                // is stopped.
+                awgTurnOff(handleToClose);
+            // The service is asked to stop after the native side is down, and
+            // unconditionally: whatever the native state was, an interface is
+            // only ever dropped when the service goes away.
             stopVpnService();
         }
 
