@@ -448,6 +448,8 @@ public final class GoBackend implements Backend {
             // Closes the TUN fd and joins the worker threads before returning,
             // so the interface is gone by the time the service is stopped.
             awgTurnOff(handleToClose);
+            // The service is asked to stop after the native side is down; if it
+            // was never started (Always-On) the platform stops it by intent.
             stopVpnService();
         }
 
@@ -474,18 +476,21 @@ public final class GoBackend implements Backend {
                 Thread.currentThread().interrupt();
             Log.d(TAG, "VpnService future not complete while stopping", e);
         }
-        if (service != null) {
+        if (service != null)
             service.setOwner(null);
-            service.stopSelf();
-        } else {
-            // The service may have been started without the future being completed
-            // (Always-On mode), so ask the platform to stop it by intent as well.
-            try {
-                context.stopService(new Intent(context, VpnService.class));
-            } catch (final RuntimeException e) {
-                Log.w(TAG, "stopService failed", e);
-            }
+        // Stop by intent rather than `stopSelf()`. The service is started with
+        // `startService`, whose startId only `stopSelf(startId)` or a
+        // `stopService` retires; a plain `stopSelf()` from another thread does
+        // not remove the started state, and Android keeps the service - and
+        // with it the VPN interface and the status-bar key - alive.
+        try {
+            context.stopService(new Intent(context, VpnService.class));
+        } catch (final RuntimeException e) {
+            Log.w(TAG, "stopService failed", e);
         }
+        // The service object is going away, so the next `getState(UP)` has to
+        // wait for a fresh instance instead of reusing a dead one.
+        vpnService = vpnService.newIncompleteFuture();
     }
 
     /**

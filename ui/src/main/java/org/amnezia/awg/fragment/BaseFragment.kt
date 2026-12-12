@@ -4,6 +4,7 @@
  */
 package org.amnezia.awg.fragment
 
+import android.app.Activity
 import android.content.Context
 import android.util.Log
 import android.view.View
@@ -24,6 +25,7 @@ import org.amnezia.awg.databinding.TunnelDetailFragmentBinding
 import org.amnezia.awg.databinding.TunnelListItemBinding
 import org.amnezia.awg.model.ObservableTunnel
 import org.amnezia.awg.util.ErrorMessages
+import org.amnezia.awg.widget.ToggleSwitch
 import kotlinx.coroutines.launch
 
 /**
@@ -33,13 +35,20 @@ import kotlinx.coroutines.launch
 abstract class BaseFragment : Fragment(), OnSelectedTunnelChangedListener {
     private var pendingTunnel: ObservableTunnel? = null
     private var pendingTunnelUp: Boolean? = null
+    private var pendingSwitch: ToggleSwitch? = null
     private val permissionActivityResultLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         val tunnel = pendingTunnel
         val checked = pendingTunnelUp
-        if (tunnel != null && checked != null)
-            setTunnelStateWithPermissionsResult(tunnel, checked)
+        val switch = pendingSwitch
+        if (tunnel != null && checked != null && result.resultCode == Activity.RESULT_OK)
+            setTunnelStateWithPermissionsResult(tunnel, checked, switch)
+        else
+            // Denied or dismissed: nothing will change, so the switch has to
+            // stop looking like the request is still in flight.
+            switch?.revertChecked()
         pendingTunnel = null
         pendingTunnelUp = null
+        pendingSwitch = null
     }
 
     protected var selectedTunnel: ObservableTunnel?
@@ -64,6 +73,7 @@ abstract class BaseFragment : Fragment(), OnSelectedTunnelChangedListener {
             is TunnelListItemBinding -> binding.item
             else -> return
         } ?: return
+        val switch = view as? ToggleSwitch
         val activity = activity ?: return
         activity.lifecycleScope.launch {
             if (Application.getBackend() is GoBackend) {
@@ -72,6 +82,7 @@ abstract class BaseFragment : Fragment(), OnSelectedTunnelChangedListener {
                     if (intent != null) {
                         pendingTunnel = tunnel
                         pendingTunnelUp = checked
+                        pendingSwitch = switch
                         permissionActivityResultLauncher.launch(intent)
                         return@launch
                     }
@@ -81,17 +92,28 @@ abstract class BaseFragment : Fragment(), OnSelectedTunnelChangedListener {
                         .setAnchorView(view.findViewById(R.id.create_fab))
                         .show()
                     Log.e(TAG, message, e)
+                    switch?.revertChecked()
+                    return@launch
                 }
             }
-            setTunnelStateWithPermissionsResult(tunnel, checked)
+            setTunnelStateWithPermissionsResult(tunnel, checked, switch)
         }
     }
 
-    private fun setTunnelStateWithPermissionsResult(tunnel: ObservableTunnel, checked: Boolean) {
+    private fun setTunnelStateWithPermissionsResult(
+        tunnel: ObservableTunnel,
+        checked: Boolean,
+        switch: ToggleSwitch? = null
+    ) {
         val activity = activity ?: return
         activity.lifecycleScope.launch {
             try {
                 tunnel.setStateAsync(Tunnel.State.of(checked))
+                // The binding only pushes a new value when the state actually
+                // changed; a no-op transition would otherwise leave the switch
+                // disabled forever.
+                if (tunnel.state != Tunnel.State.of(checked))
+                    switch?.revertChecked()
             } catch (e: Throwable) {
                 val error = ErrorMessages[e]
                 val messageResId = if (checked) R.string.error_up else R.string.error_down
@@ -103,6 +125,7 @@ abstract class BaseFragment : Fragment(), OnSelectedTunnelChangedListener {
                         .show()
                 else
                     Toast.makeText(activity, message, Toast.LENGTH_LONG).show()
+                switch?.revertChecked()
                 Log.e(TAG, message, e)
             }
         }

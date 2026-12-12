@@ -238,10 +238,16 @@ impl DeviceHandle {
     /// `VpnService`: the kernel keeps the interface (and the status-bar key)
     /// alive while the tun fd is open, and the fd is only released here.
     pub fn shutdown(&mut self) {
+        // Two stages, and the order matters. `stop` only signals the workers
+        // and drops the sockets; the tun descriptor stays open until they are
+        // joined, because they are still polling it. Closing it first would
+        // both race the epoll set and leave `join` waiting on threads that
+        // cannot wake up, which is exactly a hang on the caller's thread.
         self.with_device_mut(|d| d.stop());
         while let Some(thread) = self.threads.pop() {
             let _ = thread.join();
         }
+        self.with_device_mut(|d| d.close_tun());
     }
 
     pub fn clean(&mut self) {
@@ -584,20 +590,33 @@ impl Device {
     /// Signalling the event loop first makes the worker threads leave, then
     /// the TUN socket and the UDP sockets are dropped, which is what actually
     /// closes the descriptors.
+    /// Ask the worker threads to exit and release everything except the tun
+    /// descriptor.
+    ///
+    /// The descriptor is deliberately left open: the workers are still polling
+    /// it, and `DeviceHandle::shutdown` closes it once they are joined. Use
+    /// `close_tun` for that.
     pub fn stop(&mut self) {
         if let Some(notice) = self.exit_notice.as_ref() {
             self.queue.trigger_notification(notice);
         }
-        // Closing the sleep/deadline sockets unblocks the worker threads.
+        // Dropping the sockets unblocks the workers that are waiting on them.
         self.udp4 = None;
         self.udp6 = None;
         self.peers.clear();
         self.peers_by_idx.clear();
         self.peers_by_ip.clear();
-        // Android starts the device with `iface` shared with the loop, so the
-        // descriptor is only released once every reference is gone. Closing it
-        // here - once, before the `Arc` unwinds - is what makes the kernel drop
-        // the `VpnService` interface and with it the status-bar key.
+    }
+
+    /// Release the tun descriptor, which takes Android's interface - and the
+    /// status-bar key with it - down.
+    ///
+    /// Only valid once the workers have exited: they read and poll it.
+    pub fn close_tun(&mut self) {
+        // The device shares `iface` with the event loop through an `Arc`, so
+        // waiting for the final `Drop` would postpone the close to whenever the
+        // last reference happens to go away. Closing it here is what makes the
+        // kernel drop the interface deterministically.
         self.iface.close_once();
     }
 

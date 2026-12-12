@@ -5,6 +5,7 @@ use super::Error;
 use libc::*;
 use std::io;
 use std::os::unix::io::{AsRawFd, RawFd};
+use std::sync::atomic::{AtomicI32, Ordering};
 
 const TUNSETIFF: u64 = 0x4004_54ca;
 
@@ -36,9 +37,11 @@ pub struct ifreq {
     ifr_ifru: IfrIfru,
 }
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 pub struct TunSocket {
-    fd: RawFd,
+    /// Closed exactly once, either by `close_once` during teardown or by
+    /// `Drop`; -1 means the descriptor is already gone.
+    fd: AtomicI32,
     name: String,
     /// MTU reported when the name cannot be resolved through ioctl, which is
     /// the case for every `VpnService` fd (Android's tun has no `/dev/net/tun`
@@ -48,7 +51,13 @@ pub struct TunSocket {
 
 impl Drop for TunSocket {
     fn drop(&mut self) {
-        unsafe { close(self.fd) };
+        // A descriptor already closed by teardown must not be closed again: by
+        // the time the last `Arc` unlocks, the kernel may have recycled that
+        // number for an unrelated socket, and closing it would break that one.
+        let fd = self.fd.swap(-1, Ordering::AcqRel);
+        if fd >= 0 {
+            unsafe { close(fd) }
+        }
     }
 }
 
@@ -60,23 +69,25 @@ impl TunSocket {
     /// event-loop threads through an `Arc`, so waiting for the final `Drop` is
     /// not enough: teardown calls this to release it deterministically.
     ///
-    /// A second close is harmless - it fails with `EBADF` and is ignored.
+    /// Closing twice is not harmless - the descriptor number can be reused -
+    /// so the field is cleared as the close happens and `Drop` becomes a no-op.
     pub fn close_once(&self) {
-        if self.fd >= 0 {
-            unsafe { close(self.fd) };
+        let fd = self.fd.swap(-1, Ordering::AcqRel);
+        if fd >= 0 {
+            unsafe { close(fd) };
         }
     }
 }
 
 impl AsRawFd for TunSocket {
     fn as_raw_fd(&self) -> RawFd {
-        self.fd
+        self.fd.load(Ordering::Relaxed)
     }
 }
 
 impl TunSocket {
     fn write(&self, buf: &[u8]) -> usize {
-        match unsafe { write(self.fd, buf.as_ptr() as _, buf.len() as _) } {
+        match unsafe { write(self.fd.load(Ordering::Relaxed), buf.as_ptr() as _, buf.len() as _) } {
             -1 => 0,
             n => n as usize,
         }
@@ -87,7 +98,7 @@ impl TunSocket {
         let provided_fd = name.parse::<i32>();
         if let Ok(fd) = provided_fd {
             return Ok(TunSocket {
-                fd,
+                fd: AtomicI32::new(fd),
                 name: name.to_string(),
                 fixed_mtu: None,
             });
@@ -116,13 +127,14 @@ impl TunSocket {
         }
 
         let name = name.to_string();
-        Ok(TunSocket { fd, name, fixed_mtu: None })
+        Ok(TunSocket { fd: AtomicI32::new(fd), name, fixed_mtu: None })
     }
 
     pub fn set_non_blocking(self) -> Result<TunSocket, Error> {
-        match unsafe { fcntl(self.fd, F_GETFL) } {
+        let fd = self.fd.load(Ordering::Relaxed);
+        match unsafe { fcntl(fd, F_GETFL) } {
             -1 => Err(Error::FCntl(io::Error::last_os_error())),
-            flags => match unsafe { fcntl(self.fd, F_SETFL, flags | O_NONBLOCK) } {
+            flags => match unsafe { fcntl(fd, F_SETFL, flags | O_NONBLOCK) } {
                 -1 => Err(Error::FCntl(io::Error::last_os_error())),
                 _ => Ok(self),
             },
@@ -181,7 +193,7 @@ impl TunSocket {
     }
 
     pub fn read<'a>(&self, dst: &'a mut [u8]) -> Result<&'a mut [u8], Error> {
-        match unsafe { read(self.fd, dst.as_mut_ptr() as _, dst.len()) } {
+        match unsafe { read(self.fd.load(Ordering::Relaxed), dst.as_mut_ptr() as _, dst.len()) } {
             -1 => Err(Error::IfaceRead(io::Error::last_os_error())),
             n => Ok(&mut dst[..n as usize]),
         }
