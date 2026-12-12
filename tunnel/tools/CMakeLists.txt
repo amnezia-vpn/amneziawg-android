@@ -19,17 +19,34 @@ add_executable(libwg.so ${WG_SOURCES})
 target_include_directories(libwg.so PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/amneziawg-tools/src/uapi/linux/" "${CMAKE_CURRENT_SOURCE_DIR}/amneziawg-tools/src/")
 target_compile_options(libwg.so PUBLIC -std=gnu11 -include ${CMAKE_CURRENT_SOURCE_DIR}/ndk-compat/compat.h -DRUNSTATEDIR=\"/data/data/${ANDROID_PACKAGE_NAME}/cache\")
 
-add_custom_target(libwg-go.so WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/libwg-go" COMMENT "Building amneziawg-go" VERBATIM COMMAND "${ANDROID_HOST_PREBUILTS}/bin/make"
-    ANDROID_ARCH_NAME=${ANDROID_ARCH_NAME}
-    ANDROID_PACKAGE_NAME=${ANDROID_PACKAGE_NAME}
-    GRADLE_USER_HOME=${GRADLE_USER_HOME}
-    CC=${CMAKE_C_COMPILER}
-    CFLAGS=${CMAKE_C_FLAGS}
-    LDFLAGS=${CMAKE_SHARED_LINKER_FLAGS}
-    SYSROOT=${CMAKE_SYSROOT}
-    TARGET=${CMAKE_C_COMPILER_TARGET}
-    DESTDIR=${CMAKE_LIBRARY_OUTPUT_DIRECTORY}
-    BUILDDIR=${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/../generated-src
+# The userspace tunnel is written in Rust (tunnel/rust) and is produced as
+# libawg_tunnel.so.  The target keeps its historical `libwg-go.so` name because
+# Gradle requests that target explicitly (see tunnel/build.gradle.kts).  The Go
+# sources under `tunnel/tools/libwg-go` are no longer built.
+# `add_custom_target` has no way to pass environment variables. The old Go
+# target got away with `X=${value}` because its Makefile happened to survive
+# the extra argv entries, but a shell script does not: `TARGET=...` and
+# `SYSROOT=...` are simply appended as arguments, so build-android.sh saw an
+# empty TARGET and tried to use `-clang` as the linker. `cmake -E env` sets the
+# variables for real. Its nested COMMAND list form is avoided too, because that
+# is the syntax that silently accepted the bogus assignments above.
+add_custom_target(libwg-go.so
+    COMMENT "Building libawg_tunnel.so (Rust)"
+    VERBATIM
+    COMMAND "${CMAKE_COMMAND}" -E env
+        "ANDROID_ABI=${ANDROID_ABI}"
+        "ANDROID_ARCH_NAME=${ANDROID_ARCH_NAME}"
+        "ANDROID_PACKAGE_NAME=${ANDROID_PACKAGE_NAME}"
+        "ANDROID_API_LEVEL=${ANDROID_PLATFORM_LEVEL}"
+        "GRADLE_USER_HOME=${GRADLE_USER_HOME}"
+        "CC=${CMAKE_C_COMPILER}"
+        "CFLAGS=${CMAKE_C_FLAGS}"
+        "LDFLAGS=${CMAKE_SHARED_LINKER_FLAGS}"
+        "SYSROOT=${CMAKE_SYSROOT}"
+        "TARGET=${CMAKE_C_COMPILER_TARGET}"
+        "DESTDIR=${CMAKE_LIBRARY_OUTPUT_DIRECTORY}"
+        "BUILDDIR=${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/../generated-src"
+        sh "${CMAKE_CURRENT_SOURCE_DIR}/../rust/build-android.sh"
 )
 
 # Strip unwanted ELF sections to prevent DT_FLAGS_1 warnings on old Android versions

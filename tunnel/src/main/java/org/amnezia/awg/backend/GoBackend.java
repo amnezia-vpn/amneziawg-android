@@ -38,8 +38,13 @@ import androidx.collection.ArraySet;
 import static org.amnezia.awg.GoBackend.*;
 
 /**
- * Implementation of {@link Backend} that uses the amneziawg-go userspace implementation to provide
- * AmneziaWG tunnels.
+ * Implementation of {@link Backend} that uses the Rust userspace implementation
+ * ({@code tunnel/rust}, packaged as {@code libawg_tunnel.so}) to provide AmneziaWG tunnels.
+ *
+ * <p>The JNI entry points and the UAPI configuration format are unchanged from the previous
+ * amneziawg-go based library, so this class keeps its historical name: the manifest refers to
+ * {@code org.amnezia.awg.backend.GoBackend$VpnService} and the GUI uses {@code is GoBackend}
+ * checks.
  */
 @NonNullForAll
 public final class GoBackend implements Backend {
@@ -60,7 +65,7 @@ public final class GoBackend implements Backend {
      * @param context An Android {@link Context}
      */
     public GoBackend(final Context context) {
-        SharedLibraryLoader.loadSharedLibrary(context, "wg-go");
+        SharedLibraryLoader.loadSharedLibrary(context, "awg_tunnel");
         this.context = context;
     }
 
@@ -274,9 +279,9 @@ public final class GoBackend implements Backend {
     }
 
     /**
-     * Get the version of the underlying amneziawg-go library.
+     * Get the version of the underlying native tunnel library.
      *
-     * @return {@link String} value of the version of the amneziawg-go library.
+     * @return {@link String} value reported by the Rust backend (e.g. {@code 3.1.4-rust}).
      */
     @Override
     public String getVersion() {
@@ -417,7 +422,7 @@ public final class GoBackend implements Backend {
             try (final ParcelFileDescriptor tun = builder.establish()) {
                 if (tun == null)
                     throw new BackendException(Reason.TUN_CREATION_ERROR);
-                Log.d(TAG, "Go backend " + awgVersion());
+                Log.d(TAG, "Rust backend " + awgVersion());
                 currentTunnelHandle = awgTurnOn(tunnel.getName(), tun.detachFd(), goConfig);
             }
             if (currentTunnelHandle < 0)

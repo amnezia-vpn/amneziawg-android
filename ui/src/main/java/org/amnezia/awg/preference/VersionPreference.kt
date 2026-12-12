@@ -42,7 +42,7 @@ class VersionPreference(context: Context, attrs: AttributeSet?) : Preference(con
     companion object {
         private fun getBackendPrettyName(context: Context, backend: Backend) = when (backend) {
             is AwgQuickBackend -> context.getString(R.string.type_name_kernel_module)
-            is GoBackend -> context.getString(R.string.type_name_go_userspace)
+            is GoBackend -> context.getString(R.string.type_name_rust_userspace)
             else -> ""
         }
     }

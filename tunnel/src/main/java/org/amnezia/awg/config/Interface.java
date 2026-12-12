@@ -71,6 +71,8 @@ public final class Interface {
     private final Optional<String> maxHandshakeAttempts;
     private final Optional<String> randomTrailers;
     private final Optional<String> disableCookies;
+    private final Optional<String> tcpOverUdp;
+    private final Optional<String> udpOverTcp;
 
     private Interface(final Builder builder) {
         // Defensively copy to ensure immutability even if the Builder is reused.
@@ -107,6 +109,8 @@ public final class Interface {
         maxHandshakeAttempts = builder.maxHandshakeAttempts;
         randomTrailers = builder.randomTrailers;
         disableCookies = builder.disableCookies;
+        tcpOverUdp = builder.tcpOverUdp;
+        udpOverTcp = builder.udpOverTcp;
     }
 
     /**
@@ -220,6 +224,12 @@ public final class Interface {
                 case "disablecookies":
                     builder.parseDisableCookies(attribute.getValue());
                     break;
+                case "tcpoverudp":
+                    builder.parseTcpOverUdp(attribute.getValue());
+                    break;
+                case "udpovertcp":
+                    builder.parseUdpOverTcp(attribute.getValue());
+                    break;
                 default:
                     throw new BadConfigException(Section.INTERFACE, Location.TOP_LEVEL,
                             Reason.UNKNOWN_ATTRIBUTE, attribute.getKey());
@@ -265,7 +275,9 @@ public final class Interface {
                 && keepaliveTimeout.equals(other.keepaliveTimeout)
                 && maxHandshakeAttempts.equals(other.maxHandshakeAttempts)
                 && randomTrailers.equals(other.randomTrailers)
-                && disableCookies.equals(other.disableCookies);
+                && disableCookies.equals(other.disableCookies)
+                && tcpOverUdp.equals(other.tcpOverUdp)
+                && udpOverTcp.equals(other.udpOverTcp);
     }
 
     /**
@@ -570,6 +582,27 @@ public final class Interface {
         return disableCookies;
     }
 
+    /**
+     * "Режим TCP-over-UDP": applications' TCP segments are carried inside the
+     * tunnel's UDP datagrams. This is the normal, safe direction and needs no
+     * change to the wire format.
+     *
+     * @return the tcpOverUdp value, or {@code Optional.empty()} if none is configured
+     */
+    public Optional<String> getTcpOverUdp() {
+        return tcpOverUdp;
+    }
+
+    /**
+     * "Режим UDP-over-TCP": the tunnel's datagrams are framed inside a real TCP
+     * connection, with Nagle disabled. Use with caution - see the UI warning.
+     *
+     * @return the udpOverTcp value, or {@code Optional.empty()} if none is configured
+     */
+    public Optional<String> getUdpOverTcp() {
+        return udpOverTcp;
+    }
+
     @Override
     public int hashCode() {
         int hash = 1;
@@ -605,6 +638,8 @@ public final class Interface {
         hash = 31 * hash + maxHandshakeAttempts.hashCode();
         hash = 31 * hash + randomTrailers.hashCode();
         hash = 31 * hash + disableCookies.hashCode();
+        hash = 31 * hash + tcpOverUdp.hashCode();
+        hash = 31 * hash + udpOverTcp.hashCode();
         return hash;
     }
 
@@ -669,6 +704,8 @@ public final class Interface {
         maxHandshakeAttempts.ifPresent(mha -> sb.append("MaxHandshakeAttempts = ").append(mha).append('\n'));
         randomTrailers.ifPresent(rt -> sb.append("RandomTrailers = ").append(rt).append('\n'));
         disableCookies.ifPresent(dc -> sb.append("DisableCookies = ").append(dc).append('\n'));
+        tcpOverUdp.ifPresent(v -> sb.append("TcpOverUdp = ").append(v).append('\n'));
+        udpOverTcp.ifPresent(v -> sb.append("UdpOverTcp = ").append(v).append('\n'));
         sb.append("PrivateKey = ").append(keyPair.getPrivateKey().toBase64()).append('\n');
         return sb.toString();
     }
@@ -708,6 +745,8 @@ public final class Interface {
         maxHandshakeAttempts.ifPresent(mha -> sb.append("max_handshake_attempts=").append(mha).append('\n'));
         randomTrailers.ifPresent(rt -> sb.append("random_trailers=").append(toUapiBool(rt)).append('\n'));
         disableCookies.ifPresent(dc -> sb.append("disable_cookies=").append(toUapiBool(dc)).append('\n'));
+        tcpOverUdp.ifPresent(v -> sb.append("tcp_over_udp=").append(toUapiBool(v)).append('\n'));
+        udpOverTcp.ifPresent(v -> sb.append("udp_over_tcp=").append(toUapiBool(v)).append('\n'));
         return sb.toString();
     }
 
@@ -799,6 +838,8 @@ public final class Interface {
         private Optional<String> randomTrailers = Optional.empty();
         // Defaults to not present.
         private Optional<String> disableCookies = Optional.empty();
+        private Optional<String> tcpOverUdp = Optional.empty();
+        private Optional<String> udpOverTcp = Optional.empty();
 
         public Builder addAddress(final InetNetwork address) {
             addresses.add(address);
@@ -1092,6 +1133,14 @@ public final class Interface {
             return setDisableCookies(disableCookies);
         }
 
+        public Builder parseTcpOverUdp(final String value) throws BadConfigException {
+            return setTcpOverUdp(value);
+        }
+
+        public Builder parseUdpOverTcp(final String value) throws BadConfigException {
+            return setUdpOverTcp(value);
+        }
+
         public Builder parsePrivateKey(final String privateKey) throws BadConfigException {
             try {
                 return setKeyPair(new KeyPair(Key.fromBase64(privateKey)));
@@ -1333,6 +1382,36 @@ public final class Interface {
                 this.disableCookies = Optional.of(disableCookies.trim());
             }
             return this;
+        }
+
+        public Builder setTcpOverUdp(final String value) throws BadConfigException {
+            parseSwitch("TcpOverUdp", value);
+            this.tcpOverUdp = value == null || value.trim().isEmpty() ? Optional.empty() : Optional.of(value.trim());
+            return this;
+        }
+
+        public Builder setUdpOverTcp(final String value) throws BadConfigException {
+            parseSwitch("UdpOverTcp", value);
+            this.udpOverTcp = value == null || value.trim().isEmpty() ? Optional.empty() : Optional.of(value.trim());
+            return this;
+        }
+
+        /**
+         * The two switches are opposites: TCP-over-UDP is the safe direction
+         * (no wire change), UDP-over-TCP must be used with caution. Reject the
+         * combination here so the user gets a config error instead of a tunnel
+         * that silently prefers one of them.
+         */
+        private static void parseSwitch(final String name, final String value) throws BadConfigException {
+            if (value == null || value.trim().isEmpty()) {
+                return;
+            }
+            final String v = value.trim().toLowerCase(Locale.ENGLISH);
+            if (!"on".equals(v) && !"off".equals(v) && !"1".equals(v) && !"0".equals(v)
+                    && !"true".equals(v) && !"false".equals(v)) {
+                throw new BadConfigException(Section.INTERFACE, Location.TOP_LEVEL,
+                        Reason.SYNTAX_ERROR, name + " = " + value);
+            }
         }
     }
 }

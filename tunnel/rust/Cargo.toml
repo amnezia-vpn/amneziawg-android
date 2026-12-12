@@ -1,0 +1,32 @@
+[package]
+name = "awg-tunnel"
+version = "3.1.4"
+edition = "2021"
+rust-version = "1.80"
+license = "Apache-2.0"
+description = "AmneziaWG userspace tunnel core in Rust (JNI backend for the Android GUI)"
+publish = false
+
+[lib]
+name = "awg_tunnel"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+
+[features]
+# Print tunnel diagnostics to stderr (host builds); Android always logs to logcat.
+verbose-log = []
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+debug = false
+strip = "symbols"
+panic = "abort"
+
+[profile.dev]
+panic = "abort"
+
+# `panic = "abort"` in profiles is ignored for `cargo test` (the test harness
+# needs unwinding), so tests build fine without extra flags.

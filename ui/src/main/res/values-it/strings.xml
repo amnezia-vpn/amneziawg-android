@@ -226,7 +226,7 @@
     <string name="tunnel_dns_failure">Impossibile risolve il nome di domino: \"%s\"</string>
     <string name="tunnel_rename_error">Impossibile rinominare il tunnel: %s</string>
     <string name="tunnel_rename_success">Tunnel rinominato correttamente in “%s”</string>
-    <string name="type_name_go_userspace">Spazio utente Go</string>
+    <string name="type_name_rust_userspace">Spazio utente Rust</string>
     <string name="type_name_kernel_module">Modulo kernel</string>
     <string name="unknown_error">Errore sconosciuto</string>
     <string name="version_summary">Backend %1$s %2$s</string>

@@ -793,6 +793,66 @@
                                 android:text="@={config.interface.disableCookies}" />
                         </com.google.android.material.textfield.TextInputLayout>
 
+                        <org.amnezia.awg.widget.ToggleSwitch
+                            android:id="@+id/tcp_over_udp_switch"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_margin="4dp"
+                            android:checked="@={config.interface.tcpOverUdp}"
+                            android:text="@string/tcp_over_udp"
+                            app:layout_constraintEnd_toEndOf="parent"
+                            app:layout_constraintStart_toStartOf="parent"
+                            app:layout_constraintTop_toBottomOf="@+id/disable_cookies_layout" />
+
+                        <com.google.android.material.textview.MaterialTextView
+                            android:id="@+id/tcp_over_udp_summary"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="4dp"
+                            android:layout_marginEnd="4dp"
+                            android:text="@string/tcp_over_udp_summary"
+                            android:textAppearance="?attr/textAppearanceBodySmall"
+                            app:layout_constraintEnd_toEndOf="parent"
+                            app:layout_constraintStart_toStartOf="parent"
+                            app:layout_constraintTop_toBottomOf="@+id/tcp_over_udp_switch" />
+
+                        <org.amnezia.awg.widget.ToggleSwitch
+                            android:id="@+id/udp_over_tcp_switch"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_margin="4dp"
+                            android:checked="@={config.interface.udpOverTcp}"
+                            android:text="@string/udp_over_tcp"
+                            app:layout_constraintEnd_toEndOf="parent"
+                            app:layout_constraintStart_toStartOf="parent"
+                            app:layout_constraintTop_toBottomOf="@+id/tcp_over_udp_summary" />
+
+                        <com.google.android.material.textview.MaterialTextView
+                            android:id="@+id/udp_over_tcp_summary"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="4dp"
+                            android:layout_marginEnd="4dp"
+                            android:text="@string/udp_over_tcp_summary"
+                            android:textAppearance="?attr/textAppearanceBodySmall"
+                            app:layout_constraintEnd_toEndOf="parent"
+                            app:layout_constraintStart_toStartOf="parent"
+                            app:layout_constraintTop_toBottomOf="@+id/udp_over_tcp_switch" />
+
+                        <com.google.android.material.textview.MaterialTextView
+                            android:id="@+id/udp_over_tcp_warning"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="4dp"
+                            android:layout_marginEnd="4dp"
+                            android:text="@string/udp_over_tcp_warning"
+                            android:textAppearance="?attr/textAppearanceBodySmall"
+                            android:textColor="?attr/colorError"
+                            android:textStyle="bold"
+                            app:layout_constraintEnd_toEndOf="parent"
+                            app:layout_constraintStart_toStartOf="parent"
+                            app:layout_constraintTop_toBottomOf="@+id/udp_over_tcp_summary" />
+
                         <com.google.android.material.button.MaterialButton
                             android:id="@+id/set_excluded_applications"
                             style="@style/Widget.Material3.Button.TextButton"
@@ -808,7 +868,7 @@
                             app:layout_constraintBottom_toBottomOf="parent"
                             app:layout_constraintEnd_toEndOf="parent"
                             app:layout_constraintStart_toStartOf="parent"
-                            app:layout_constraintTop_toBottomOf="@id/disable_cookies_layout"
+                            app:layout_constraintTop_toBottomOf="@id/udp_over_tcp_warning"
                             app:rippleColor="?attr/colorSecondary"
                             tools:text="4 excluded applications" />
                     </androidx.constraintlayout.widget.ConstraintLayout>

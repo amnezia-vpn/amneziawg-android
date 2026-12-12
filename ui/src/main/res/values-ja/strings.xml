@@ -213,7 +213,7 @@
     <string name="tunnel_dns_failure">DNSホスト名を解決できませんでした: “%s”</string>
     <string name="tunnel_rename_error">トンネル名を変更できません: %s</string>
     <string name="tunnel_rename_success">トンネル名を “%s” に変更しました</string>
-    <string name="type_name_go_userspace">Go ユーザースペース</string>
+    <string name="type_name_rust_userspace">Rust ユーザースペース</string>
     <string name="type_name_kernel_module">カーネルモジュール</string>
     <string name="unknown_error">未知のエラー</string>
     <string name="version_summary">%1$s バックエンド %2$s</string>
