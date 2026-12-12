@@ -172,6 +172,13 @@ jobs:
           set -u
           status=0
           cargo test --lib -- --test-threads=1 2>&1 | tee cargo-test.log || status=$?
+          if [ "${status}" -ne 0 ]; then
+            # The hosted log is not reachable from every environment this
+            # branch is built from, so a failure has to say why on its own.
+            detail=$(grep -E "^error(\[|:)|^ +--> |panicked|assertion" cargo-test.log | head -n 6 | tr '\n' '~' | cut -c1-900)
+            [ -z "${detail}" ] && detail=$(tail -n 6 cargo-test.log | tr '\n' '~' | cut -c1-900)
+            echo "::error title=cargo failed::${detail}"
+          fi
           exit "${status}"
 
       - name: Decode keystore from secret
