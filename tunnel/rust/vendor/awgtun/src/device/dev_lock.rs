@@ -24,6 +24,28 @@ impl<T> Lock<T> {
 }
 
 impl<T: ?Sized> Lock<T> {
+    /// Whether a writer holds or has asked for the device. Test support.
+    pub fn writer_pending(&self) -> bool {
+        let (ref lock, _) = &self.wants_write;
+        *lock.lock()
+    }
+
+    /// Acquire a read lock if possible right now.
+    ///
+    /// Neither waits for a queued writer nor reserves anything: `None` means
+    /// "someone is writing". Teardown uses it so its best-effort cleanup can
+    /// give up instead of blocking behind a lock its own threads may hold.
+    pub fn try_read(&self) -> Option<LockReadGuard<'_, T>> {
+        let (ref lock, _) = &self.wants_write;
+        if *lock.lock() {
+            return None;
+        }
+        self.inner.try_read().map(|inner| LockReadGuard {
+            wants_write: &self.wants_write,
+            inner,
+        })
+    }
+
     /// Acquire a read lock
     pub fn read(&self) -> LockReadGuard<'_, T> {
         let (ref lock, ref cvar) = &self.wants_write;
@@ -106,3 +128,4 @@ impl<'a, T: ?Sized> Deref for LockReadGuard<'a, T> {
         &self.inner
     }
 }
+

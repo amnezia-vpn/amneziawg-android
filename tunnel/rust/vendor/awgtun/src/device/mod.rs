@@ -3,7 +3,10 @@
 
 pub mod allowed_ips;
 pub mod api;
-mod dev_lock;
+// Public so the embedder can assert the behaviour its teardown depends on;
+// the engine's own test harness needs dev-dependencies the vendored copy does
+// not carry.
+pub mod dev_lock;
 pub mod drop_privileges;
 #[cfg(test)]
 mod integration_tests;
@@ -220,10 +223,44 @@ impl DeviceHandle {
     /// configuration change goes through `try_writeable`: it asks them to
     /// yield, applies the change, and lets them resume.
     pub fn with_device_mut<R>(&self, f: impl FnOnce(&mut Device) -> R) -> R {
+        // The workers hold a read lock for as long as they are parked in
+        // `epoll_wait`, and the upgrade below needs them to let go of it.
+        // Nothing releases it on their behalf: a parked worker only wakes on an
+        // event, and the yield notification is that event. This call therefore
+        // has to run *inside* the preparation step, where the writer intent is
+        // already set and no worker can slip back in as a reader - exactly the
+        // shape the UAPI path in `api.rs` uses. Without it the upgrade waits for
+        // guards nobody is going to drop, which is a teardown that never
+        // returns: `awgTurnOff` never finishes, so the service is never stopped
+        // and the switch never sees a new state.
         self.device
             .read()
-            .try_writeable(|_| {}, f)
+            .try_writeable(
+                // This is the whole point: the workers hold a read lock while
+                // they are parked in `epoll_wait`, and they only let go when
+                // told to yield. Without this signal the upgrade below waits
+                // for guards that nobody is going to drop.
+                |device| device.trigger_yield(),
+                |device| {
+                    device.cancel_yield();
+                    f(device)
+                },
+            )
             .expect("device is shutting down")
+    }
+
+    /// How many worker threads this handle started and that have not been
+    /// joined. Test-support: a teardown test needs to know the workers exist,
+    /// because a teardown of a device with no workers cannot deadlock and would
+    /// therefore pass without proving anything.
+    pub fn worker_count(&self) -> usize {
+        self.threads.len()
+    }
+
+    /// Whether a writer currently holds or has asked for the device. Test
+    /// support for the same reason.
+    pub fn is_writer_pending(&self) -> bool {
+        self.device.writer_pending()
     }
 
     /// Android: read-only access to the device.
@@ -248,13 +285,6 @@ impl DeviceHandle {
             let _ = thread.join();
         }
         self.with_device_mut(|d| d.close_tun());
-    }
-
-    pub fn clean(&mut self) {
-        for path in &self.device.read().cleanup_paths {
-            // attempt to remove any file we created in the work dir
-            let _ = std::fs::remove_file(path);
-        }
     }
 
     fn event_loop(_i: usize, device: &Lock<Device>) {
@@ -329,8 +359,14 @@ impl DeviceHandle {
 
 impl Drop for DeviceHandle {
     fn drop(&mut self) {
-        self.device.read().trigger_exit();
-        self.clean();
+        // Best effort, and never a lock that can block: this runs on the JNI
+        // thread after `shutdown`, when the workers may already be gone.
+        if let Some(guard) = self.device.try_read() {
+            guard.trigger_exit();
+            for path in &guard.cleanup_paths {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
 }
 
@@ -881,19 +917,26 @@ impl Device {
         Ok(())
     }
 
+    // The notifiers are registered after the socket and interface handlers, so
+    // a device whose construction failed half-way has neither. These are
+    // reachable from `Drop` and from teardown, where a panic would abort the
+    // process rather than unwind.
     pub(crate) fn trigger_yield(&self) {
-        self.queue
-            .trigger_notification(self.yield_notice.as_ref().unwrap())
+        if let Some(notice) = self.yield_notice.as_ref() {
+            self.queue.trigger_notification(notice);
+        }
     }
 
     pub(crate) fn trigger_exit(&self) {
-        self.queue
-            .trigger_notification(self.exit_notice.as_ref().unwrap())
+        if let Some(notice) = self.exit_notice.as_ref() {
+            self.queue.trigger_notification(notice);
+        }
     }
 
     pub(crate) fn cancel_yield(&self) {
-        self.queue
-            .stop_notification(self.yield_notice.as_ref().unwrap())
+        if let Some(notice) = self.yield_notice.as_ref() {
+            self.queue.stop_notification(notice);
+        }
     }
 
     fn register_udp_handler(&self, udp: socket2::Socket) -> Result<(), Error> {

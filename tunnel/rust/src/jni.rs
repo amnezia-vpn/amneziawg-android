@@ -567,6 +567,116 @@ allowed_ip=0.0.0.0/0
         );
     }
 
+    // --- The lock property the teardown depends on -------------------------
+    //
+    // These live here rather than in the engine because the engine's own test
+    // harness needs dev-dependencies the vendored copy does not carry, and a
+    // test that never runs is worse than no test.
+
+    /// A reader that is parked - which is what a worker in `epoll_wait` is,
+    /// holding a read guard - keeps the writer out until it lets go. This is
+    /// exactly why the writer has to wake the workers instead of just waiting.
+    #[test]
+    fn a_parked_reader_keeps_the_writer_out() {
+        use awgtun::device::dev_lock::Lock;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let lock = Arc::new(Lock::new(0usize));
+        let release = Arc::new(AtomicBool::new(false));
+        let parked = Arc::new(AtomicBool::new(false));
+
+        let reader = {
+            let lock = Arc::clone(&lock);
+            let release = Arc::clone(&release);
+            let parked = Arc::clone(&parked);
+            std::thread::spawn(move || {
+                let guard = lock.read();
+                parked.store(true, Ordering::SeqCst);
+                while !release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                drop(guard);
+            })
+        };
+
+        while !parked.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let writer = {
+            let lock = Arc::clone(&lock);
+            std::thread::spawn(move || lock.read().try_writeable(|_| {}, |v| *v = 1).is_some())
+        };
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(
+            !writer.is_finished(),
+            "the writer got in while a reader was still parked"
+        );
+
+        release.store(true, Ordering::SeqCst);
+        reader.join().expect("reader thread");
+        assert!(
+            writer.join().expect("writer thread"),
+            "the writer never got in after the reader left"
+        );
+        assert_eq!(*lock.read(), 1, "the write did not land");
+    }
+
+    /// The teardown must actually return while workers are running.
+    ///
+    /// The regression: `with_device_mut` took a read guard and only then asked
+    /// for the upgrade. `Lock::read` blocks new readers once a writer has
+    /// announced itself, and the workers need to become readers again to see
+    /// the yield - so neither side could move. The call never returned, and
+    /// that call is what stops the `VpnService` and reports the new state.
+    ///
+    /// Joined with a deadline, so a regression fails the build instead of
+    /// hanging it.
+    #[test]
+    fn a_live_tunnel_can_be_turned_off() {
+        let cfg = DeviceConfig {
+            n_threads: 2,
+            use_connected_socket: false,
+            use_multi_queue: false,
+            uapi_fd: -1,
+            mtu: Some(1280),
+            skip_api_socket: true,
+        };
+        let raw = raw_fd("/dev/net/tun").expect("/dev/net/tun");
+        let mut handle = DeviceHandle::new(&raw.to_string(), cfg).expect("device");
+
+        // Without live workers a teardown cannot deadlock, so the test would
+        // pass without proving anything.
+        assert_eq!(handle.worker_count(), 2, "the workers were not started");
+
+        // Bring it up the way `awgTurnOn` does, so the workers have work.
+        let status = handle.with_device_mut(|d| {
+            d.apply_uapi(
+                "private_key=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n\n",
+            )
+        });
+        assert_eq!(status, 0, "the device rejected a minimal config");
+        // The upgrade must have been released again; if it leaked, every later
+        // reader - the status thread polling the device - would hang too.
+        assert!(
+            !handle.is_writer_pending(),
+            "the write lock was left pending after the config was applied"
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            handle.shutdown();
+            let _ = tx.send(());
+        });
+        // Generous for a loaded runner, far short of "never".
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok(),
+            "shutdown did not return: the write lock never came free"
+        );
+    }
+
     /// Turning a tunnel off twice must not panic, hang, or close a descriptor
     /// that has already been released. Both the DOWN transition and the
     /// service's `onDestroy` reach the teardown, and they can race.
