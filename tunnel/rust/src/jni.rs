@@ -258,7 +258,7 @@ unsafe fn new_java_string(env: *mut JNIEnv, s: &str) -> JString {
 /// Version string shown by the app's settings screen.
 pub const VERSION: &str = concat!("awgtun ", env!("CARGO_PKG_VERSION"), " / BoringTun+AmneziaWG");
 
-static NEXT_HANDLE: AtomicI32 = AtomicI32::new(0);
+static NEXT_HANDLE: AtomicI32 = AtomicI32::new(1);
 static HANDLES: Mutex<Option<HashMap<i32, DeviceHandle>>> = Mutex::new(None);
 
 fn with_handles<R>(f: impl FnOnce(&mut HashMap<i32, DeviceHandle>) -> R) -> R {
@@ -415,7 +415,19 @@ fn turn_on(tun_fd: i32, settings: &str) -> i32 {
         return -1;
     }
 
-    let id = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+    // Handles stay positive: the GUI treats any negative return as a failure, so
+    // the counter wraps to 1 at the top of the range instead of running into the
+    // sign bit, however long the process lives.
+    let id = loop {
+        let current = NEXT_HANDLE.load(Ordering::Relaxed);
+        let next = if current >= i32::MAX { 1 } else { current + 1 };
+        if NEXT_HANDLE
+            .compare_exchange(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            break current;
+        }
+    };
     with_handles(|m| m.insert(id, handle));
     log_debug(&format!("awgTurnOn: handle {id} up on port {}", port_of(id)));
     id
