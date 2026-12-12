@@ -445,13 +445,47 @@ public final class GoBackend implements Backend {
             currentTunnel = null;
             currentTunnelHandle = -1;
             currentConfig = null;
+            // Closes the TUN fd and joins the worker threads before returning,
+            // so the interface is gone by the time the service is stopped.
             awgTurnOff(handleToClose);
-            try {
-                vpnService.get(0, TimeUnit.NANOSECONDS).stopSelf();
-            } catch (final TimeoutException ignored) { }
+            stopVpnService();
         }
 
         tunnel.onStateChange(state);
+    }
+
+    /**
+     * Stop the {@link VpnService} so Android tears the interface down and removes the VPN key
+     * from the status bar.
+     *
+     * <p>{@code stopSelf()} used to be reached only through a zero-timeout
+     * {@code vpnService.get(...)}, which throws {@link TimeoutException} whenever the service
+     * future has not completed yet - and that exception was swallowed. The key then stayed in
+     * the status bar until the process died. The future is now waited on briefly and the service
+     * is stopped unconditionally, including when it is not there yet: in that case
+     * {@code startService} has not been issued or the platform already stopped it.
+     */
+    private void stopVpnService() {
+        VpnService service = null;
+        try {
+            service = vpnService.get(2, TimeUnit.SECONDS);
+        } catch (final TimeoutException | ExecutionException | InterruptedException e) {
+            if (e instanceof InterruptedException)
+                Thread.currentThread().interrupt();
+            Log.d(TAG, "VpnService future not complete while stopping", e);
+        }
+        if (service != null) {
+            service.setOwner(null);
+            service.stopSelf();
+        } else {
+            // The service may have been started without the future being completed
+            // (Always-On mode), so ask the platform to stop it by intent as well.
+            try {
+                context.stopService(new Intent(context, VpnService.class));
+            } catch (final RuntimeException e) {
+                Log.w(TAG, "stopService failed", e);
+            }
+        }
     }
 
     /**
@@ -535,8 +569,34 @@ public final class GoBackend implements Backend {
             return super.onStartCommand(intent, flags, startId);
         }
 
-        public void setOwner(final GoBackend owner) {
+        public void setOwner(@Nullable final GoBackend owner) {
             this.owner = owner;
+        }
+
+        /**
+         * The system revoked our VPN permission (the user turned the tunnel off in system
+         * settings, another VPN took over, Always-On was cleared, ...).
+         *
+         * <p>Without this override the interface stayed configured and the key stayed in the
+         * status bar until the process was killed. Native teardown runs first, then the service
+         * stops itself, which is what makes Android drop the interface and the icon.
+         */
+        @Override
+        public void onRevoke() {
+            Log.i(TAG, "VPN permission revoked by the system");
+            final GoBackend backend = owner;
+            if (backend != null && backend.currentTunnelHandle != -1) {
+                final Tunnel tunnel = backend.currentTunnel;
+                final int handle = backend.currentTunnelHandle;
+                backend.currentTunnel = null;
+                backend.currentTunnelHandle = -1;
+                backend.currentConfig = null;
+                backend.stopStatusJob();
+                awgTurnOff(handle);
+                if (tunnel != null)
+                    tunnel.onStateChange(State.DOWN);
+            }
+            stopSelf();
         }
     }
 }
