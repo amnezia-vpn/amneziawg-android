@@ -1,0 +1,27 @@
+name: zziconcheck
+on: push
+jobs:
+  icons:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: check launcher resources in APK
+        run: |
+          set +e
+          S=/usr/local/lib/android/sdk
+          export ANDROID_HOME="$S" ANDROID_SDK_ROOT="$S"
+          MOD=$(grep "ndkVersion" settings.gradle.kts | head -1)
+          echo "settings: $MOD"
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable >/dev/null 2>&1
+          . "${HOME}/.cargo/env"
+          rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android >/dev/null 2>&1
+          echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
+          chmod +x ./gradlew
+          ./gradlew --offline --no-daemon assembleDebug > g.log 2>&1 || ./gradlew --no-daemon assembleDebug > g.log 2>&1
+          echo "gradle rc=$?"
+          APK=$(find . -name "*.apk" | head -1)
+          echo "apk=$APK"
+          AAPT2=$(find $S/build-tools -name aapt2 | sort | tail -1)
+          echo "aapt2=$AAPT2"
+          "$AAPT2" dump resources "$APK" > res.txt 2>&1
+          echo "::error::ICONS :: $(grep -E 'mipmap/ic_launcher|mipmap/ic_launcher_round|ic_launcher_foreground|ic_launcher_monochrome|ic_launcher_background' res.txt | sed 's/^ *//' | sort -u | head -12 | tr '\n' '|')"
