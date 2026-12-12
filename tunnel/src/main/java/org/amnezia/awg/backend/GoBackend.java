@@ -322,8 +322,8 @@ public final class GoBackend implements Backend {
         if (state == State.UP) {
             final Config originalConfig = currentConfig;
             final Tunnel originalTunnel = currentTunnel;
-            if (currentTunnel != null)
-                setStateInternal(currentTunnel, null, State.DOWN);
+            if (originalTunnel != null)
+                teardown(State.DOWN, true);
             try {
                 setStateInternal(tunnel, config, state);
             } catch (final Exception e) {
@@ -336,18 +336,58 @@ public final class GoBackend implements Backend {
             // current one: that identity check races with the UI, and a request
             // ignored because the tunnel object was replaced leaves the
             // interface - and the status-bar key - running.
-            final Tunnel runningTunnel = currentTunnel;
-            if (runningTunnel != null)
-                setStateInternal(runningTunnel, null, State.DOWN);
+            teardown(state, true);
         }
         return getState(tunnel);
     }
 
+    /**
+     * Bring any running tunnel down: native first, then the service, and report
+     * the new state once.
+     *
+     * <p>The single teardown path. It is called from the DOWN transition, from
+     * the service's {@code onDestroy} and from {@code onRevoke}, all of which can
+     * arrive concurrently, so it takes the state atomically and is a no-op when
+     * nothing is up.
+     */
+    private void teardown(final State finalState, final boolean stopService) {
+        final int handleToClose;
+        final Tunnel tunnelToNotify;
+        synchronized (stateLock) {
+            handleToClose = currentTunnelHandle;
+            tunnelToNotify = currentTunnel;
+            currentTunnel = null;
+            currentConfig = null;
+            currentTunnelHandle = -1;
+        }
+        // Outside the lock: both touch native and the status thread.
+        stopStatusJob();
+        if (handleToClose != -1)
+            // Closes the TUN fd and joins the worker threads before returning,
+            // so the interface is gone by the time the service is stopped.
+            awgTurnOff(handleToClose);
+        // Unconditionally: an interface is only ever dropped when the service
+        // goes away, whatever the native state was. Skipped by callers that are
+        // already inside the service lifecycle - stopping it from there would
+        // re-enter `onDestroy`.
+        if (stopService)
+            stopVpnService();
+        if (tunnelToNotify != null)
+            tunnelToNotify.onStateChange(finalState);
+    }
+
+    /**
+     * Bring a tunnel up. Going down is {@link #teardown}, which every caller
+     * uses instead of passing {@code DOWN} here.
+     */
     private void setStateInternal(final Tunnel tunnel, @Nullable final Config config, final State state)
             throws Exception {
         Log.i(TAG, "Bringing tunnel " + tunnel.getName() + ' ' + state);
 
-        if (state == State.UP) {
+        if (state != State.UP)
+            throw new IllegalArgumentException("setStateInternal only brings tunnels up");
+
+        {
             if (config == null)
                 throw new BackendException(Reason.TUNNEL_MISSING_CONFIG);
 
@@ -454,30 +494,11 @@ public final class GoBackend implements Backend {
             service.protect(awgGetSocketV6(currentTunnelHandle));
 
             launchStatusJob();
-        } else {
-            final int handleToClose;
-            synchronized (stateLock) {
-                handleToClose = currentTunnelHandle;
-                currentTunnel = null;
-                currentConfig = null;
-                currentTunnelHandle = -1;
-            }
-            // Outside the lock: both touch native and the status thread, and
-            // neither may run while the state is being read elsewhere.
-            stopStatusJob();
-            if (handleToClose == -1)
-                Log.w(TAG, "Native tunnel already down; stopping the service anyway");
-            else
-                // Closes the TUN fd and joins the worker threads before
-                // returning, so the interface is gone by the time the service
-                // is stopped.
-                awgTurnOff(handleToClose);
-            // The service is asked to stop after the native side is down, and
-            // unconditionally: whatever the native state was, an interface is
-            // only ever dropped when the service goes away.
-            stopVpnService();
         }
 
+        // `setStateInternal` only ever brings a tunnel up now; going down is
+        // `teardown`'s job, and it is reached from `setState`, from the
+        // service's `onDestroy` and from `onRevoke`.
         tunnel.onStateChange(state);
     }
 
@@ -595,17 +616,12 @@ public final class GoBackend implements Backend {
 
         @Override
         public void onDestroy() {
-            if (owner != null) {
-                final Tunnel tunnel = owner.currentTunnel;
-                if (tunnel != null) {
-                    if (owner.currentTunnelHandle != -1)
-                        awgTurnOff(owner.currentTunnelHandle);
-                    owner.currentTunnel = null;
-                    owner.currentTunnelHandle = -1;
-                    owner.currentConfig = null;
-                    tunnel.onStateChange(State.DOWN);
-                }
-            }
+            final GoBackend backend = owner;
+            if (backend != null)
+                // Shared with the DOWN path: it takes the state atomically and
+                // reports DOWN once, so the GUI does not keep showing a tunnel
+                // that is gone.
+                backend.teardown(State.DOWN, false);
             // Only if this instance is still the one the future holds; a
             // successor may already have registered itself.
             vpnService.resetIfCompletedWith(this);
@@ -640,17 +656,8 @@ public final class GoBackend implements Backend {
         public void onRevoke() {
             Log.i(TAG, "VPN permission revoked by the system");
             final GoBackend backend = owner;
-            if (backend != null && backend.currentTunnelHandle != -1) {
-                final Tunnel tunnel = backend.currentTunnel;
-                final int handle = backend.currentTunnelHandle;
-                backend.currentTunnel = null;
-                backend.currentTunnelHandle = -1;
-                backend.currentConfig = null;
-                backend.stopStatusJob();
-                awgTurnOff(handle);
-                if (tunnel != null)
-                    tunnel.onStateChange(State.DOWN);
-            }
+            if (backend != null)
+                backend.teardown(State.DOWN, false);
             stopSelf();
         }
     }
