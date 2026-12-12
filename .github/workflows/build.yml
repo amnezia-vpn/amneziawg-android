@@ -161,10 +161,24 @@ jobs:
         shell: bash
         working-directory: tunnel/rust
         run: |
-          set -euo pipefail
           # Cheap signal before the multi-ABI Android build: the crate has no
-          # dependencies, so this stays fast.
-          cargo test --offline
+          # dependencies, so this stays fast. The report is written to a file and
+          # echoed as an annotation so a failure is readable in the run summary,
+          # not only in the (separately hosted) raw log.
+          set -uo pipefail
+          cargo test --offline --no-fail-fast > cargo-test.log 2>&1
+          status=$?
+          tail -n 40 cargo-test.log
+          if [ "${status}" -ne 0 ]; then
+            {
+              echo "::error::cargo test failed (exit ${status})"
+              echo '```'
+              grep -E "panicked|FAILED|^error|test result" cargo-test.log | head -n 25
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit "${status}"
+          fi
+          grep -E "test result" cargo-test.log >> "$GITHUB_STEP_SUMMARY" || true
 
       - name: Decode keystore from secret
         if: ${{ steps.cfg.outputs.needs_signing == 'true' }}
