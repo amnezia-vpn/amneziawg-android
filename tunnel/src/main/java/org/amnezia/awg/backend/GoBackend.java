@@ -51,12 +51,25 @@ public final class GoBackend implements Backend {
     private static final int DNS_RESOLUTION_RETRIES = 10;
     private static final String TAG = "AmneziaWG/GoBackend";
     @Nullable private static AlwaysOnCallback alwaysOnCallback;
-    private static GhettoCompletableFuture<VpnService> vpnService = new GhettoCompletableFuture<>();
+    /**
+     * Written from the service callbacks (main thread) and from the backend's
+     * coroutine, and replaced when a service goes away, so it is volatile: a
+     * stale value makes a start believe a dead service is still alive.
+     */
+    private static volatile GhettoCompletableFuture<VpnService> vpnService = new GhettoCompletableFuture<>();
     private final Context context;
-    @Nullable private Config currentConfig;
-    @Nullable private Tunnel currentTunnel;
-    private int currentTunnelHandle = -1;
-    @Nullable private Thread statusThread;
+    /**
+     * The tunnel state is read from the GUI thread, the status thread, the
+     * service callbacks and the coroutine that changes the state, so these
+     * fields are volatile: without it a reader can see a stale tunnel as UP
+     * (or a stale handle as live) and a teardown request is ignored as a
+     * no-op. {@link #stateLock} makes the read-modify-write of the trio atomic.
+     */
+    @Nullable private volatile Config currentConfig;
+    @Nullable private volatile Tunnel currentTunnel;
+    private volatile int currentTunnelHandle = -1;
+    private final Object stateLock = new Object();
+    @Nullable private volatile Thread statusThread;
     @Nullable private StatusCallback statusCallback;
 
     /**
@@ -309,8 +322,8 @@ public final class GoBackend implements Backend {
         if (state == State.UP) {
             final Config originalConfig = currentConfig;
             final Tunnel originalTunnel = currentTunnel;
-            if (currentTunnel != null)
-                setStateInternal(currentTunnel, null, State.DOWN);
+            if (originalTunnel != null)
+                teardown(State.DOWN, true);
             try {
                 setStateInternal(tunnel, config, state);
             } catch (final Exception e) {
@@ -318,17 +331,63 @@ public final class GoBackend implements Backend {
                     setStateInternal(originalTunnel, originalConfig, State.UP);
                 throw e;
             }
-        } else if (state == State.DOWN && tunnel == currentTunnel) {
-            setStateInternal(tunnel, null, State.DOWN);
+        } else if (state == State.DOWN) {
+            // Tear down whatever is up, not only if `tunnel` happens to be the
+            // current one: that identity check races with the UI, and a request
+            // ignored because the tunnel object was replaced leaves the
+            // interface - and the status-bar key - running.
+            teardown(state, true);
         }
         return getState(tunnel);
     }
 
+    /**
+     * Bring any running tunnel down: native first, then the service, and report
+     * the new state once.
+     *
+     * <p>The single teardown path. It is called from the DOWN transition, from
+     * the service's {@code onDestroy} and from {@code onRevoke}, all of which can
+     * arrive concurrently, so it takes the state atomically and is a no-op when
+     * nothing is up.
+     */
+    private void teardown(final State finalState, final boolean stopService) {
+        final int handleToClose;
+        final Tunnel tunnelToNotify;
+        synchronized (stateLock) {
+            handleToClose = currentTunnelHandle;
+            tunnelToNotify = currentTunnel;
+            currentTunnel = null;
+            currentConfig = null;
+            currentTunnelHandle = -1;
+        }
+        // Outside the lock: both touch native and the status thread.
+        stopStatusJob();
+        if (handleToClose != -1)
+            // Closes the TUN fd and joins the worker threads before returning,
+            // so the interface is gone by the time the service is stopped.
+            awgTurnOff(handleToClose);
+        // Unconditionally: an interface is only ever dropped when the service
+        // goes away, whatever the native state was. Skipped by callers that are
+        // already inside the service lifecycle - stopping it from there would
+        // re-enter `onDestroy`.
+        if (stopService)
+            stopVpnService();
+        if (tunnelToNotify != null)
+            tunnelToNotify.onStateChange(finalState);
+    }
+
+    /**
+     * Bring a tunnel up. Going down is {@link #teardown}, which every caller
+     * uses instead of passing {@code DOWN} here.
+     */
     private void setStateInternal(final Tunnel tunnel, @Nullable final Config config, final State state)
             throws Exception {
         Log.i(TAG, "Bringing tunnel " + tunnel.getName() + ' ' + state);
 
-        if (state == State.UP) {
+        if (state != State.UP)
+            throw new IllegalArgumentException("setStateInternal only brings tunnels up");
+
+        {
             if (config == null)
                 throw new BackendException(Reason.TUNNEL_MISSING_CONFIG);
 
@@ -435,23 +494,54 @@ public final class GoBackend implements Backend {
             service.protect(awgGetSocketV6(currentTunnelHandle));
 
             launchStatusJob();
-        } else {
-            if (currentTunnelHandle == -1) {
-                Log.w(TAG, "Tunnel already down");
-                return;
-            }
-            stopStatusJob();
-            int handleToClose = currentTunnelHandle;
-            currentTunnel = null;
-            currentTunnelHandle = -1;
-            currentConfig = null;
-            awgTurnOff(handleToClose);
-            try {
-                vpnService.get(0, TimeUnit.NANOSECONDS).stopSelf();
-            } catch (final TimeoutException ignored) { }
         }
 
+        // `setStateInternal` only ever brings a tunnel up now; going down is
+        // `teardown`'s job, and it is reached from `setState`, from the
+        // service's `onDestroy` and from `onRevoke`.
         tunnel.onStateChange(state);
+    }
+
+    /**
+     * Stop the {@link VpnService} so Android tears the interface down and removes the VPN key
+     * from the status bar.
+     *
+     * <p>{@code stopSelf()} used to be reached only through a zero-timeout
+     * {@code vpnService.get(...)}, which throws {@link TimeoutException} whenever the service
+     * future has not completed yet - and that exception was swallowed. The key then stayed in
+     * the status bar until the process died. The future is now waited on briefly and the service
+     * is stopped unconditionally, including when it is not there yet: in that case
+     * {@code startService} has not been issued or the platform already stopped it.
+     */
+    private void stopVpnService() {
+        VpnService service = null;
+        try {
+            service = vpnService.get(2, TimeUnit.SECONDS);
+        } catch (final TimeoutException | ExecutionException | InterruptedException e) {
+            if (e instanceof InterruptedException)
+                Thread.currentThread().interrupt();
+            Log.d(TAG, "VpnService future not complete while stopping", e);
+        }
+        if (service != null)
+            service.setOwner(null);
+        // Stop by intent rather than `stopSelf()`. The service is started with
+        // `startService`, whose startId only `stopSelf(startId)` or a
+        // `stopService` retires; a plain `stopSelf()` from another thread does
+        // not remove the started state, and Android keeps the service - and
+        // with it the VPN interface and the status-bar key - alive.
+        try {
+            context.stopService(new Intent(context, VpnService.class));
+        } catch (final RuntimeException e) {
+            Log.w(TAG, "stopService failed", e);
+        }
+        // The service object is going away, so the next `setState(UP)` has to
+        // wait for a fresh instance instead of reusing a dead one. Conditional,
+        // because starting a new tunnel may already have completed the future
+        // with the successor.
+        if (service != null)
+            vpnService.resetIfCompletedWith(service);
+        else
+            vpnService = vpnService.newIncompleteFuture();
     }
 
     /**
@@ -465,13 +555,29 @@ public final class GoBackend implements Backend {
     // TODO: When we finally drop API 21 and move to API 24, delete this and replace with the ordinary CompletableFuture.
     private static final class GhettoCompletableFuture<V> {
         private final LinkedBlockingQueue<V> completion = new LinkedBlockingQueue<>(1);
-        private final FutureTask<V> result = new FutureTask<>(completion::peek);
+        // Replaced when the future is reset, so it is not final.
+        private volatile FutureTask<V> result = new FutureTask<>(completion::peek);
 
         public boolean complete(final V value) {
             final boolean offered = completion.offer(value);
             if (offered)
                 result.run();
             return offered;
+        }
+
+        /**
+         * Forget a completed value, but only if it is the given one.
+         *
+         * <p>A service resets the future in {@code onDestroy}, and that is
+         * asynchronous: by the time it runs, a newer service may already have
+         * completed the future. Resetting unconditionally would discard it and
+         * the next start would wait two seconds and fail.
+         */
+        public void resetIfCompletedWith(final V value) {
+            if (completion.peek() != value)
+                return;
+            completion.clear();
+            result = new FutureTask<>(completion::peek);
         }
 
         public V get() throws ExecutionException, InterruptedException {
@@ -503,30 +609,29 @@ public final class GoBackend implements Backend {
 
         @Override
         public void onCreate() {
-            vpnService.complete(this);
+            final GhettoCompletableFuture<VpnService> future = vpnService;
+            future.complete(this);
             super.onCreate();
         }
 
         @Override
         public void onDestroy() {
-            if (owner != null) {
-                final Tunnel tunnel = owner.currentTunnel;
-                if (tunnel != null) {
-                    if (owner.currentTunnelHandle != -1)
-                        awgTurnOff(owner.currentTunnelHandle);
-                    owner.currentTunnel = null;
-                    owner.currentTunnelHandle = -1;
-                    owner.currentConfig = null;
-                    tunnel.onStateChange(State.DOWN);
-                }
-            }
-            vpnService = vpnService.newIncompleteFuture();
+            final GoBackend backend = owner;
+            if (backend != null)
+                // Shared with the DOWN path: it takes the state atomically and
+                // reports DOWN once, so the GUI does not keep showing a tunnel
+                // that is gone.
+                backend.teardown(State.DOWN, false);
+            // Only if this instance is still the one the future holds; a
+            // successor may already have registered itself.
+            vpnService.resetIfCompletedWith(this);
             super.onDestroy();
         }
 
         @Override
         public int onStartCommand(@Nullable final Intent intent, final int flags, final int startId) {
-            vpnService.complete(this);
+            final GhettoCompletableFuture<VpnService> future = vpnService;
+            future.complete(this);
             if (intent == null || intent.getComponent() == null || !intent.getComponent().getPackageName().equals(getPackageName())) {
                 Log.d(TAG, "Service started by Always-on VPN feature");
                 if (alwaysOnCallback != null)
@@ -535,8 +640,25 @@ public final class GoBackend implements Backend {
             return super.onStartCommand(intent, flags, startId);
         }
 
-        public void setOwner(final GoBackend owner) {
+        public void setOwner(@Nullable final GoBackend owner) {
             this.owner = owner;
+        }
+
+        /**
+         * The system revoked our VPN permission (the user turned the tunnel off in system
+         * settings, another VPN took over, Always-On was cleared, ...).
+         *
+         * <p>Without this override the interface stayed configured and the key stayed in the
+         * status bar until the process was killed. Native teardown runs first, then the service
+         * stops itself, which is what makes Android drop the interface and the icon.
+         */
+        @Override
+        public void onRevoke() {
+            Log.i(TAG, "VPN permission revoked by the system");
+            final GoBackend backend = owner;
+            if (backend != null)
+                backend.teardown(State.DOWN, false);
+            stopSelf();
         }
     }
 }

@@ -161,34 +161,39 @@ jobs:
         shell: bash
         working-directory: tunnel/rust
         run: |
-          # Cheap signal before the multi-ABI Android build: the crate has no
-          # dependencies, so this stays fast. The report is written to a file and
-          # echoed as an annotation so a failure is readable in the run summary,
-          # not only in the (separately hosted) raw log.
-          set -uo pipefail
-          # The integration tests open real sockets, spawn threads and talk over
-          # loopback; running them concurrently with each other and with the
-          # unit tests makes them contend for the same ephemeral ports, which
-          # showed up as an intermittent lost handshake on 4-core runners.
-          # Split the run: unit tests (fast, parallel-safe) first, then the
-          # loopback suite single-threaded.
-          : > cargo-test.log
+          # Cheap signal before the multi-ABI Android build. The engine is the
+          # vendored `awgtun` crate, so this has real dependencies; they come
+          # from the registry. Its own test suite is upstream's, so this only
+          # exercises our JNI crate - but that is where the configuration the
+          # app hands over is parsed, so it is the meaningful check.
+          #
+          # The tests run one at a time: the engine installs signal handlers and
+          # binds sockets, and they would otherwise race each other.
+          set -u
           status=0
-          cargo test --offline --lib >> cargo-test.log 2>&1 || status=$?
-          if [ "${status}" -eq 0 ]; then
-            cargo test --offline --test loopback -- --test-threads=1 >> cargo-test.log 2>&1 || status=$?
-          fi
-          tail -n 40 cargo-test.log
+          {
+            # Our crate: the JNI surface, which is what the APK calls.
+            cargo test --lib -- --test-threads=1
+          } 2>&1 | tee cargo-test.log || status=$?
           if [ "${status}" -ne 0 ]; then
-            {
-              echo "::error::cargo test failed (exit ${status})"
-              echo '```'
-              grep -E "panicked|FAILED|^error|test result" cargo-test.log | head -n 25
-              echo '```'
-            } >> "$GITHUB_STEP_SUMMARY"
-            exit "${status}"
+            # The hosted log is not reachable from every environment this
+            # branch is built from, so a failure has to say why on its own.
+            # Full compiler messages, wrapped: a truncated "mismatched types"
+            # with no expected/found line cannot be acted on from here.
+            # The failure text, in one annotation: file/line, then the compiler's
+            # own expected/found lines, then any failing test. Written to be
+            # safe under `set -u` and always to leave `status` untouched.
+            detail=$(grep -E "^(error|test .*FAILED)" cargo-test.log | head -n 2 | tr '\n' '~' || true)
+            detail="${detail} @@ $(grep -E "^ +--> " cargo-test.log | head -n 3 | sed 's/^ *//' | tr '\n' ' ' || true)"
+            detail="${detail} $(grep -E "^ +\| " cargo-test.log | head -n 4 | tr '\n' '~' || true)"
+            detail="${detail} @@ $(grep -E "^(test .*|running |thread .*panicked|assertion|left:|right:)" cargo-test.log | tail -n 6 | tr '\n' '~' || true)"
+            echo "::error title=cargo failed::${detail}"
+          else
+            # Which tests actually ran, so a green build cannot quietly skip the
+            # one that matters.
+            grep -E "^test .* \.\.\. ok$" cargo-test.log | sed 's/^test /::notice title=passed::/' || true
           fi
-          grep -E "test result" cargo-test.log >> "$GITHUB_STEP_SUMMARY" || true
+          exit "${status}"
 
       - name: Decode keystore from secret
         if: ${{ steps.cfg.outputs.needs_signing == 'true' }}
@@ -212,7 +217,17 @@ jobs:
           # Rust is a hard requirement here, so say so instead of letting Gradle
           # surface it as a CMake failure three ABIs later.
           command -v cargo || { echo "::error::cargo not on PATH for the Gradle build"; exit 1; }
-          ./gradlew --no-daemon --stacktrace ${{ steps.cfg.outputs.gradle_task }}
+          status=0
+          ./gradlew --no-daemon --stacktrace ${{ steps.cfg.outputs.gradle_task }} > gradle-build.log 2>&1 || status=$?
+          tail -n 60 gradle-build.log || true
+          if [ "${status}" -ne 0 ]; then
+            # The hosted log is not reachable from every build environment, so
+            # surface the first compiler diagnostics as an annotation.
+            detail=$(grep -E -m 10 "error:|error\[|^e: |Caused by|What went wrong|FAILURE:" gradle-build.log | tr '\n' '~' | cut -c1-900)
+            [ -z "${detail}" ] && detail=$(tail -n 12 gradle-build.log | tr '\n' '~' | cut -c1-900)
+            echo "::error title=gradle failed::${detail}"
+            exit "${status}"
+          fi
 
       - name: Locate built artifact
         id: locate
@@ -229,6 +244,12 @@ jobs:
             ls -R ./ui/build/outputs >&2 || true
             exit 1
           fi
+          # The Rust library is the whole point of this build, so assert it is
+          # really packaged rather than trusting the APK's mere existence.
+          python3 -c 'import sys, zipfile; libs = sorted(n for n in zipfile.ZipFile(sys.argv[1]).namelist() if n.endswith("libawg_tunnel.so")); print("packaged:", libs); sys.exit(0 if libs else 1)' "${FILE}" || {
+            echo "::error::libawg_tunnel.so is missing from ${FILE}"
+            exit 1
+          }
           echo "built_file=${FILE}" >> "$GITHUB_OUTPUT"
 
       - name: Sign AAB

@@ -84,14 +84,31 @@ fi
 CARGO_TARGET_ENV="CARGO_TARGET_$(echo "${RUST_TARGET}" | tr 'a-z-' 'A-Z_')_LINKER"
 export "${CARGO_TARGET_ENV}=${LINKER}"
 
+# `ring` (the engine's crypto) compiles C and assembly, so it needs the NDK
+# toolchain as well and not just the linker: without these it falls back to the
+# host `cc` and its build script fails. `cc` derives the archiver from the
+# compiler path, but AR is set explicitly for the targets where it cannot.
+NDK_BIN="$(dirname "${LINKER}")"
+export CC="${LINKER}"
+export AR="${NDK_BIN}/llvm-ar"
+export RANLIB="${NDK_BIN}/llvm-ranlib"
+[ -x "${AR}" ] || unset AR
+[ -x "${RANLIB}" ] || unset RANLIB
+
 echo "awg-tunnel: building ${RUST_TARGET} with ${LINKER}"
 
-# `--offline` keeps CI hermetic; the crate has no dependencies.
+# The engine is the vendored `awgtun` crate (a BoringTun fork with the
+# AmneziaWG extensions), so this build has third-party dependencies. Gradle
+# runs CMake once per ABI, in parallel: let cargo lock the shared build
+# directory itself instead of racing the other ABIs over it.
+CARGO_FLAGS="--release --target ${RUST_TARGET}"
+if [ -n "${AWG_CARGO_OFFLINE:-}" ]; then
+    CARGO_FLAGS="${CARGO_FLAGS} --offline"
+fi
+
 "${CARGO}" build \
     --manifest-path "${SRC_DIR}/Cargo.toml" \
-    --release \
-    --target "${RUST_TARGET}" \
-    --offline
+    ${CARGO_FLAGS}
 
 mkdir -p "${DESTDIR}"
 cp "${SRC_DIR}/target/${RUST_TARGET}/release/libawg_tunnel.so" "${DESTDIR}/libawg_tunnel.so"

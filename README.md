@@ -16,10 +16,15 @@ macOS users may need [flock(1)](https://github.com/discoteq/flock).
 
 ### Native tunnel implementation
 
-The userspace AmneziaWG implementation lives in [`tunnel/rust`](tunnel/rust) and
-is written entirely in Rust (Noise IKpsk2, AmneziaWG 2.0/3.1 obfuscation,
-UAPI, JNI). It replaces the previous Go build (`tunnel/tools/libwg-go`) and is
-packaged into the APK as `libawg_tunnel.so`.
+The userspace AmneziaWG implementation lives in [`tunnel/rust`](tunnel/rust). It
+is Cloudflare's [BoringTun](https://github.com/cloudflare/boringtun) as vendored
+by [`awgtun`](https://github.com/AYastrebov/awgtun) - a WireGuard core with the
+AmneziaWG 2.0/3.0/3.1 obfuscation on top (Jc/Jmin/Jmax, S1-S4, H1-H4, I1-I5,
+header protection, content padding, random trailers, timing ranges) - behind a
+JNI layer that keeps the file descriptor, configuration and lifecycle contract
+the Android app already used with amneziawg-go. It replaces the previous Go
+build (`tunnel/tools/libwg-go`) and is packaged into the APK as
+`libawg_tunnel.so`.
 
 The build needs a Rust toolchain with the Android targets installed –
 see [`tunnel/rust/README.md`](tunnel/rust/README.md):
