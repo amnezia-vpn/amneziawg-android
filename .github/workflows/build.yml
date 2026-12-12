@@ -48,20 +48,20 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           ref: ${{ inputs.ref || github.ref }}
           submodules: recursive
           fetch-depth: 0
 
       - name: Set up JDK
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v5
 
       # The ubuntu-latest image ships a complete SDK at /usr/local/lib/android/sdk
       # with ANDROID_HOME/ANDROID_SDK_ROOT already exported, so this step is a
@@ -103,13 +103,19 @@ jobs:
           fi
 
           # The tunnel is cross-compiled from Rust (tunnel/rust), so cargo must
-          # exist and every Android target has to be installed.
-          if ! command -v rustup > /dev/null 2>&1; then
+          # exist and every Android target has to be installed. Note that a
+          # sourced ~/.cargo/env only affects this step, so the directory also
+          # goes on GITHUB_PATH for the Gradle step that drives cargo later.
+          if ! command -v rustup > /dev/null 2>&1 && ! command -v cargo > /dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
               | sh -s -- -y --profile minimal --default-toolchain stable
           fi
-          # shellcheck disable=SC1090
-          source "${HOME}/.cargo/env"
+          if [ -f "${HOME}/.cargo/env" ]; then
+            # shellcheck disable=SC1090
+            . "${HOME}/.cargo/env"
+          fi
+          echo "${HOME}/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="${HOME}/.cargo/bin:${PATH}"
           rustup target add \
               aarch64-linux-android \
               armv7-linux-androideabi \
@@ -179,6 +185,9 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x ./gradlew
+          # Rust is a hard requirement here, so say so instead of letting Gradle
+          # surface it as a CMake failure three ABIs later.
+          command -v cargo || { echo "::error::cargo not on PATH for the Gradle build"; exit 1; }
           ./gradlew --no-daemon --stacktrace ${{ steps.cfg.outputs.gradle_task }}
 
       - name: Locate built artifact
@@ -222,7 +231,7 @@ jobs:
           echo "final_file=${SIGNED_AAB}" >> "$GITHUB_OUTPUT"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: ${{ steps.cfg.outputs.artifact_name }}
           path: ${{ steps.sign.outputs.final_file || steps.locate.outputs.built_file }}
