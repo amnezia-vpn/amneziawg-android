@@ -84,6 +84,17 @@ fi
 CARGO_TARGET_ENV="CARGO_TARGET_$(echo "${RUST_TARGET}" | tr 'a-z-' 'A-Z_')_LINKER"
 export "${CARGO_TARGET_ENV}=${LINKER}"
 
+# `ring` (the engine's crypto) compiles C and assembly, so it needs the NDK
+# toolchain as well and not just the linker: without these it falls back to the
+# host `cc` and its build script fails. `cc` derives the archiver from the
+# compiler path, but AR is set explicitly for the targets where it cannot.
+NDK_BIN="$(dirname "${LINKER}")"
+export CC="${LINKER}"
+export AR="${NDK_BIN}/llvm-ar"
+export RANLIB="${NDK_BIN}/llvm-ranlib"
+[ -x "${AR}" ] || unset AR
+[ -x "${RANLIB}" ] || unset RANLIB
+
 echo "awg-tunnel: building ${RUST_TARGET} with ${LINKER}"
 
 # The engine is the vendored `awgtun` crate (a BoringTun fork with the

@@ -119,6 +119,13 @@ pub struct DeviceConfig {
     /// which only works when the name resolves; a `VpnService` fd does not, so
     /// the Android embedder passes the value it configured on the builder.
     pub mtu: Option<usize>,
+    /// Skip the wg-quick unix socket at `/var/run/wireguard`.
+    ///
+    /// Android configures the device through the JNI `apply_uapi` path and
+    /// cannot create that directory, so the socket is pointless there. This is
+    /// a config field rather than a `target_os` gate so that the Android code
+    /// path is exercised by the host tests as well.
+    pub skip_api_socket: bool,
 }
 
 impl Default for DeviceConfig {
@@ -131,6 +138,7 @@ impl Default for DeviceConfig {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             uapi_fd: -1,
             mtu: None,
+            skip_api_socket: cfg!(target_os = "android"),
         }
     }
 }

@@ -3,7 +3,7 @@ use std::time::Duration;
 // Android (bionic) and Linux both expose clock_gettime(2); calling it through
 // libc keeps this module free of the `nix` crate, which does not build for
 // Android targets.
-use libc::{clock_gettime, timespec, CLOCK_BOOTTIME, CLOCK_MONOTONIC};
+use libc::{clock_gettime, timespec};
 
 #[cfg(any(
     target_os = "macos",
@@ -12,7 +12,7 @@ use libc::{clock_gettime, timespec, CLOCK_BOOTTIME, CLOCK_MONOTONIC};
     target_os = "freebsd",
     target_os = "netbsd"
 ))]
-const CLOCK_ID: libc::clockid_t = CLOCK_MONOTONIC;
+const CLOCK_ID: libc::clockid_t = libc::CLOCK_MONOTONIC;
 #[cfg(not(any(
     target_os = "macos",
     target_os = "ios",
@@ -20,7 +20,7 @@ const CLOCK_ID: libc::clockid_t = CLOCK_MONOTONIC;
     target_os = "freebsd",
     target_os = "netbsd"
 )))]
-const CLOCK_ID: libc::clockid_t = CLOCK_BOOTTIME;
+const CLOCK_ID: libc::clockid_t = libc::CLOCK_BOOTTIME;
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Instant {

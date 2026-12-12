@@ -40,6 +40,13 @@ impl Device {
     /// Register the api handler for this Device. The api handler receives stream connections on a Unix socket
     /// with a known path: /var/run/wireguard/{tun_name}.sock.
     pub fn register_api_handler(&mut self) -> Result<(), Error> {
+        // Android reaches the configuration through the JNI `apply_uapi` path;
+        // `/var/run/wireguard` does not exist there and an app cannot create
+        // it, so the listener is skipped when the embedder asks for that.
+        if self.config.skip_api_socket {
+            return Ok(());
+        }
+
         let path = format!("{}/{}.sock", SOCK_DIR, self.iface.name()?);
 
         create_sock_dir();
@@ -295,30 +302,16 @@ impl Device {
     /// is replayed through `api_set` over an in-process socket pair, so both
     /// paths accept exactly the same input.
     pub fn apply_uapi(&mut self, body: &str) -> i32 {
-        use std::io::Write;
-        use std::os::unix::net::UnixStream;
-
-        let (mine, theirs) = match UnixStream::pair() {
-            Ok(pair) => pair,
-            Err(_) => return EIO,
-        };
-
         let mut text = body.to_owned();
         if !text.ends_with('\n') {
             text.push('\n');
         }
         text.push('\n'); // the blank line terminates the operation
 
-        let writer = std::thread::spawn(move || {
-            let mut mine = mine;
-            let _ = mine.write_all(text.as_bytes());
-            let _ = mine.flush();
-        });
-
-        let mut reader = BufReader::new(&theirs);
-        let status = api_set_body(&mut reader, self);
-        let _ = writer.join();
-        status
+        // `api_set_body` only needs something to read lines from, so a cursor
+        // over the text avoids a socket pair (and the thread to feed it).
+        let mut reader = BufReader::new(std::io::Cursor::new(text));
+        api_set_body(&mut reader, self)
     }
 
     /// The UDP socket fds, so an embedder can `protect()` them under Android.
@@ -336,7 +329,7 @@ impl Device {
     }
 }
 
-fn api_set(reader: &mut BufReader<&UnixStream>, d: &mut LockReadGuard<Device>) -> i32 {
+fn api_set<R: std::io::Read>(reader: &mut BufReader<R>, d: &mut LockReadGuard<Device>) -> i32 {
     d.try_writeable(
         |device| device.trigger_yield(),
         |device| {
@@ -348,13 +341,31 @@ fn api_set(reader: &mut BufReader<&UnixStream>, d: &mut LockReadGuard<Device>) -
 }
 
 /// The body of a `set=1` operation, with the device unlocked for writing.
-fn api_set_body(reader: &mut BufReader<&UnixStream>, device: &mut Device) -> i32 {
+///
+/// The reader is generic over `Read` rather than `BufRead` so that both the
+/// socket handler and `apply_uapi`'s in-memory cursor fit; `BufReader` itself
+/// supplies the buffering.
+fn api_set_body<R: std::io::Read>(reader: &mut BufReader<R>, device: &mut Device) -> i32 {
             let mut cmd = String::new();
             // AmneziaWG keys are collected and applied as one block; see
             // `apply_amnezia_block`.
             let mut amnezia_block = String::new();
 
-            while reader.read_line(&mut cmd).is_ok() {
+            // `read_line` reports `Ok(0)` at end of stream, so the loop has to
+            // look at the count: an unguarded `is_ok()` would stop silently and
+            // report success (or, here, never apply the queued AmneziaWG
+            // block) when the input is a cursor rather than a live socket.
+            loop {
+                cmd.clear();
+                let read = match reader.read_line(&mut cmd) {
+                    Ok(n) => n,
+                    Err(_) => return EIO,
+                };
+                if read == 0 {
+                    // End of stream is also a section boundary.
+                    let status = apply_amnezia_block(device, &amnezia_block);
+                    return status;
+                }
                 cmd.pop(); // remove newline if any
                 if cmd.is_empty() {
                     return apply_amnezia_block(device, &amnezia_block); // Done
@@ -427,11 +438,12 @@ fn api_set_body(reader: &mut BufReader<&UnixStream>, device: &mut Device) -> i32
                 cmd.clear();
             }
 
-            0
+            // Every iteration either continues or returns, so the loop is
+            // only left through one of the `return`s above.
 }
 
-fn api_set_peer(
-    reader: &mut BufReader<&UnixStream>,
+fn api_set_peer<R: std::io::Read>(
+    reader: &mut BufReader<R>,
     d: &mut Device,
     pub_key: x25519::PublicKey,
 ) -> i32 {
@@ -445,7 +457,27 @@ fn api_set_peer(
     let mut public_key = pub_key;
     let mut preshared_key = None;
     let mut allowed_ips: Vec<AllowedIP> = vec![];
-    while reader.read_line(&mut cmd).is_ok() {
+    // See `api_set_body`: stop on the count, not on `is_ok()`, so a cursor
+    // behaves like a socket that closes after the last line.
+    loop {
+        cmd.clear();
+        let read = match reader.read_line(&mut cmd) {
+            Ok(n) => n,
+            Err(_) => return EIO,
+        };
+        if read == 0 {
+            d.update_peer(
+                public_key,
+                remove,
+                replace_ips,
+                endpoint,
+                allowed_ips.as_slice(),
+                keepalive,
+                keepalive_range,
+                preshared_key,
+            );
+            return 0;
+        }
         cmd.pop(); // remove newline if any
         if cmd.is_empty() {
             d.update_peer(
@@ -527,7 +559,6 @@ fn api_set_peer(
         }
         cmd.clear();
     }
-    0
 }
 
 #[cfg(test)]

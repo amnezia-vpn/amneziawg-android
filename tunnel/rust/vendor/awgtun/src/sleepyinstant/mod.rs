@@ -1,6 +1,11 @@
-#![forbid(unsafe_code)]
 //! Attempts to provide the same functionality as std::time::Instant, except it
 //! uses a timer which accounts for time when the system is asleep
+//!
+//! The module used to carry `#![forbid(unsafe_code)]`, because it reached
+//! `clock_gettime` through the safe `nix` wrapper. `nix` does not build for
+//! Android here, so the call goes straight to libc and the one unavoidable
+//! `unsafe` block lives in `unix.rs`; the invariant it relies on (a valid
+//! clock id and an initialised `timespec`) is local to that call.
 use std::time::Duration;
 
 #[cfg(target_os = "windows")]

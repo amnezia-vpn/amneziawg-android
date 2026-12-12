@@ -46,6 +46,9 @@ type ReleaseStringUTFCharsFn = unsafe extern "system" fn(*mut JNIEnv, JString, *
 type NewStringUTFCharsFn = unsafe extern "system" fn(*mut JNIEnv, *const c_char) -> JString;
 type GetStringUTFLengthFn = unsafe extern "system" fn(*mut JNIEnv, JString) -> i32;
 
+// The field names mirror the JNI specification exactly, so they stay
+// CamelCase; renaming them would break the correspondence with jni.h.
+#[allow(non_snake_case)]
 #[repr(C)]
 pub struct JNINativeInterface {
     reserved0: *mut core::ffi::c_void,
@@ -386,6 +389,9 @@ fn turn_on(tun_fd: i32, settings: &str) -> i32 {
         use_multi_queue: false,
         uapi_fd: -1,
         mtu: Some(mtu),
+        // The app configures the device through this JNI path; the wg-quick
+        // socket under /var/run/wireguard cannot exist for an app.
+        skip_api_socket: true,
     };
 
     // The engine opens its tun from either a name or a numeric fd; passing the
@@ -421,8 +427,8 @@ fn turn_on(tun_fd: i32, settings: &str) -> i32 {
 /// `VpnService` interface; the caller's `stopSelf()` then removes the icon.
 fn turn_off(handle: i32) {
     let taken = with_handles(|m| m.remove(&handle));
-    if let Some(mut handle) = taken {
-        handle.shutdown();
+    if let Some(mut tunnel) = taken {
+        tunnel.shutdown();
         log_debug(&format!("awgTurnOff: handle {handle} stopped"));
     }
 }
@@ -476,3 +482,84 @@ unsafe fn log_write(prio: i32, tag: *const c_char, text: &str) {
 
 #[allow(dead_code)]
 fn _raw_fd_type_check(_fd: RawFd) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A bare descriptor that no `Drop` will close, so the engine's ownership
+    /// is the only claim on it.
+    ///
+    /// `File::into_raw_fd` deliberately forgets the file: handing the number to
+    /// the engine and keeping the `File` would close it twice.
+    fn raw_fd(path: &str) -> Option<i32> {
+        use std::os::unix::io::IntoRawFd;
+        Some(std::fs::File::open(path).ok()?.into_raw_fd())
+    }
+
+    /// The GUI emits these on every config, so a config that carries them must
+    /// still be understood by the engine.
+    #[test]
+    fn amnezia_config_from_the_gui_is_accepted() {
+        let body = "\
+private_key=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+jc=4
+jmin=50
+jmax=1000
+s1=86
+s2=40
+h1=1234567
+h2=2345678
+h3=3456789
+h4=4567890
+tcp_over_udp=0
+udp_over_tcp=0
+replace_peers=true
+public_key=101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f
+endpoint=192.0.2.1:51820
+allowed_ip=0.0.0.0/0
+";
+        let cfg = DeviceConfig {
+            n_threads: 1,
+            use_connected_socket: false,
+            use_multi_queue: false,
+            uapi_fd: -1,
+            mtu: Some(1280),
+            skip_api_socket: true,
+        };
+        // The engine takes ownership of the tun descriptor it is given and
+        // closes it on shutdown, so the test must not own one: a descriptor
+        // that both the engine and an `OwnedFd` keep would be closed twice and
+        // abort the process before the assertion could report anything. A raw
+        // descriptor leaks here, which is exactly what the test wants.
+        let raw = raw_fd("/dev/net/tun").expect("/dev/net/tun");
+        let handle = DeviceHandle::new(&raw.to_string(), cfg).expect("device");
+        let status = handle.with_device_mut(|d| d.apply_uapi(body));
+        assert_eq!(status, 0, "the engine rejected a GUI-shaped config");
+
+        // Accepted is not the same as applied: the obfuscation has to survive
+        // the round trip into the device, since that is the whole point of
+        // switching cores.
+        let report = handle.with_device(|d| d.uapi_get());
+        for expected in ["jc=4", "jmin=50", "jmax=1000", "s1=86", "s2=40"] {
+            assert!(
+                report.contains(expected),
+                "the device lost {expected}; config was:\n{report}"
+            );
+        }
+        // The header ranges are rewritten as a set, so only one of them has to
+        // be recognisable as the value that was sent.
+        assert!(
+            report.contains("h1=") && report.contains("4567890"),
+            "the device lost the header ranges; config was:\n{report}"
+        );
+    }
+
+    #[test]
+    fn mtu_is_taken_from_the_config() {
+        assert_eq!(uapi_mtu("private_key=00\nmtu=1280\n"), 1280);
+        assert_eq!(uapi_mtu("private_key=00\n"), 1420);
+        // Out-of-range values fall back rather than failing the whole config.
+        assert_eq!(uapi_mtu("mtu=10\n"), 1420);
+    }
+}
