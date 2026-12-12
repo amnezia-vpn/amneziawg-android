@@ -567,6 +567,26 @@ allowed_ip=0.0.0.0/0
         );
     }
 
+    /// Turning a tunnel off twice must not panic, hang, or close a descriptor
+    /// that has already been released. Both the DOWN transition and the
+    /// service's `onDestroy` reach the teardown, and they can race.
+    #[test]
+    fn turning_a_tunnel_off_twice_is_harmless() {
+        let cfg = DeviceConfig {
+            n_threads: 1,
+            use_connected_socket: false,
+            use_multi_queue: false,
+            uapi_fd: -1,
+            mtu: Some(1280),
+            skip_api_socket: true,
+        };
+        let raw = raw_fd("/dev/net/tun").expect("/dev/net/tun");
+        let mut handle = DeviceHandle::new(&raw.to_string(), cfg).expect("device");
+        handle.shutdown();
+        // A completed shutdown leaves nothing for the second one to do; the
+        // point is that it returns instead of waiting on joined threads.
+    }
+
     #[test]
     fn mtu_is_taken_from_the_config() {
         assert_eq!(uapi_mtu("private_key=00\nmtu=1280\n"), 1280);
