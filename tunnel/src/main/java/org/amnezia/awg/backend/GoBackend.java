@@ -51,7 +51,12 @@ public final class GoBackend implements Backend {
     private static final int DNS_RESOLUTION_RETRIES = 10;
     private static final String TAG = "AmneziaWG/GoBackend";
     @Nullable private static AlwaysOnCallback alwaysOnCallback;
-    private static GhettoCompletableFuture<VpnService> vpnService = new GhettoCompletableFuture<>();
+    /**
+     * Written from the service callbacks (main thread) and from the backend's
+     * coroutine, and replaced when a service goes away, so it is volatile: a
+     * stale value makes a start believe a dead service is still alive.
+     */
+    private static volatile GhettoCompletableFuture<VpnService> vpnService = new GhettoCompletableFuture<>();
     private final Context context;
     /**
      * The tunnel state is read from the GUI thread, the status thread, the
@@ -508,9 +513,14 @@ public final class GoBackend implements Backend {
         } catch (final RuntimeException e) {
             Log.w(TAG, "stopService failed", e);
         }
-        // The service object is going away, so the next `getState(UP)` has to
-        // wait for a fresh instance instead of reusing a dead one.
-        vpnService = vpnService.newIncompleteFuture();
+        // The service object is going away, so the next `setState(UP)` has to
+        // wait for a fresh instance instead of reusing a dead one. Conditional,
+        // because starting a new tunnel may already have completed the future
+        // with the successor.
+        if (service != null)
+            vpnService.resetIfCompletedWith(service);
+        else
+            vpnService = vpnService.newIncompleteFuture();
     }
 
     /**
@@ -524,13 +534,29 @@ public final class GoBackend implements Backend {
     // TODO: When we finally drop API 21 and move to API 24, delete this and replace with the ordinary CompletableFuture.
     private static final class GhettoCompletableFuture<V> {
         private final LinkedBlockingQueue<V> completion = new LinkedBlockingQueue<>(1);
-        private final FutureTask<V> result = new FutureTask<>(completion::peek);
+        // Replaced when the future is reset, so it is not final.
+        private volatile FutureTask<V> result = new FutureTask<>(completion::peek);
 
         public boolean complete(final V value) {
             final boolean offered = completion.offer(value);
             if (offered)
                 result.run();
             return offered;
+        }
+
+        /**
+         * Forget a completed value, but only if it is the given one.
+         *
+         * <p>A service resets the future in {@code onDestroy}, and that is
+         * asynchronous: by the time it runs, a newer service may already have
+         * completed the future. Resetting unconditionally would discard it and
+         * the next start would wait two seconds and fail.
+         */
+        public void resetIfCompletedWith(final V value) {
+            if (completion.peek() != value)
+                return;
+            completion.clear();
+            result = new FutureTask<>(completion::peek);
         }
 
         public V get() throws ExecutionException, InterruptedException {
@@ -562,7 +588,8 @@ public final class GoBackend implements Backend {
 
         @Override
         public void onCreate() {
-            vpnService.complete(this);
+            final GhettoCompletableFuture<VpnService> future = vpnService;
+            future.complete(this);
             super.onCreate();
         }
 
@@ -579,13 +606,16 @@ public final class GoBackend implements Backend {
                     tunnel.onStateChange(State.DOWN);
                 }
             }
-            vpnService = vpnService.newIncompleteFuture();
+            // Only if this instance is still the one the future holds; a
+            // successor may already have registered itself.
+            vpnService.resetIfCompletedWith(this);
             super.onDestroy();
         }
 
         @Override
         public int onStartCommand(@Nullable final Intent intent, final int flags, final int startId) {
-            vpnService.complete(this);
+            final GhettoCompletableFuture<VpnService> future = vpnService;
+            future.complete(this);
             if (intent == null || intent.getComponent() == null || !intent.getComponent().getPackageName().equals(getPackageName())) {
                 Log.d(TAG, "Service started by Always-on VPN feature");
                 if (alwaysOnCallback != null)
