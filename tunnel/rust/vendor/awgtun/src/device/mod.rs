@@ -199,6 +199,12 @@ struct ThreadData {
     /// receive and latched, since a refusal does not become an acceptance.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     udp_mode: udp_batch::Mode,
+    /// The `recvmmsg` argument arrays, allocated once and reused.
+    ///
+    /// Rebuilt per call, they came to about 6.5 KiB of structures for a batch
+    /// that usually returns nothing — see [`udp_batch::RecvBatch`].
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    recv_batch: Box<udp_batch::RecvBatch>,
 }
 
 impl DeviceHandle {
@@ -307,6 +313,7 @@ impl DeviceHandle {
             dst_buf: [0u8; MAX_UDP_SIZE],
             batch: udp_batch::new_slots(),
             udp_mode: udp_batch::Mode::new(),
+            recv_batch: udp_batch::RecvBatch::new(),
             iface: if _i == 0 || !device.read().config.use_multi_queue {
                 // For the first thread use the original iface
                 Arc::clone(&device.read().iface)
@@ -339,6 +346,8 @@ impl DeviceHandle {
             batch: udp_batch::new_slots(),
             #[cfg(any(target_os = "linux", target_os = "android"))]
             udp_mode: udp_batch::Mode::new(),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            recv_batch: udp_batch::RecvBatch::new(),
             iface: Arc::clone(&device.read().iface),
         };
 
@@ -984,6 +993,7 @@ impl Device {
                         udp.as_raw_fd(),
                         &mut t.batch,
                         &t.udp_mode,
+                        &mut t.recv_batch,
                         |slot| {
                             // Fallback and portable path: one datagram per
                             // syscall, into the slot the caller lends us.
@@ -1231,6 +1241,7 @@ impl Device {
                         udp.as_raw_fd(),
                         &mut t.batch,
                         &t.udp_mode,
+                        &mut t.recv_batch,
                         |slot| {
                             // The peer of a connected socket is implicit, so
                             // the address this returns is a placeholder the

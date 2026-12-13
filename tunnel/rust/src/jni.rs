@@ -766,7 +766,12 @@ allowed_ip=0.0.0.0/0
         }
 
         let mut slots = udp_batch::new_slots();
-        match Batch::classify(udp_batch::recvmmsg_into(
+        // Through the persistent argument buffer the worker actually uses, so
+        // the test covers the reused-header path and not just a fresh one. A
+        // header set reused without resetting `msg_namelen` truncates addresses
+        // or fails outright, which a single call would never catch.
+        let mut batch = udp_batch::RecvBatch::new();
+        match Batch::classify(batch.recv(
             receiver.as_raw_fd(),
             &mut slots,
             libc::MSG_DONTWAIT,
@@ -884,6 +889,59 @@ allowed_ip=0.0.0.0/0
             match Batch::classify(Err(std::io::Error::from_raw_os_error(code))) {
                 Batch::Idle(_) => {}
                 _ => panic!("{code} must be reported as idle, not as a refusal"),
+            }
+        }
+    }
+
+    /// A `RecvBatch` reused across calls is the point of the type, and it is
+    /// also where reuse goes wrong: `recvmmsg` writes `msg_namelen` back, so a
+    /// second call that does not reset it truncates the next address, and a
+    /// reused header set has been reported to fail with `EFAULT`. This drives
+    /// three calls — data, empty, data — through one instance and checks the
+    /// address survives each one.
+    #[test]
+    fn a_reused_batch_still_reports_addresses_and_counts() {
+        use awgtun::device::udp_batch::{self, Batch};
+        use std::net::UdpSocket;
+        use std::os::unix::io::AsRawFd;
+
+        let receiver = UdpSocket::bind(("127.0.0.1", 0)).expect("bind receiver");
+        receiver.set_nonblocking(true).expect("nonblocking");
+        let target = receiver.local_addr().expect("addr");
+        let sender = UdpSocket::bind(("127.0.0.1", 0)).expect("bind sender");
+        let sender_addr = sender.local_addr().expect("sender addr");
+
+        let mut slots = udp_batch::new_slots();
+        let mut batch = udp_batch::RecvBatch::new();
+
+        for round in 0..3 {
+            if round != 1 {
+                sender.send_to(&[round as u8; 128], target).expect("send");
+            }
+            match Batch::classify(batch.recv(
+                receiver.as_raw_fd(),
+                &mut slots,
+                libc::MSG_DONTWAIT,
+            )) {
+                Batch::Arrived(received) => {
+                    assert_eq!(received.count, 1, "round {round}: expected one datagram");
+                    assert_eq!(received.len[0], 128, "round {round}: wrong length");
+                    assert_eq!(
+                        received.addr[0].port(),
+                        sender_addr.port(),
+                        "round {round}: the source address did not survive the reuse"
+                    );
+                    assert_eq!(received.addr[0].ip(), sender_addr.ip());
+                    assert_eq!(slots[0][0], round as u8, "round {round}: wrong payload");
+                }
+                // Round 1 sends nothing; EAGAIN is the correct answer and must
+                // not be mistaken for a broken header set.
+                Batch::Idle(_) if round == 1 => {}
+                Batch::Idle(e) => panic!("round {round}: nothing readable: {e}"),
+                Batch::Unsupported(e) => {
+                    eprintln!("recvmmsg refused here ({e}); skipping");
+                    return;
+                }
             }
         }
     }

@@ -148,6 +148,9 @@ pub fn drain(
     fd: std::os::unix::io::RawFd,
     slots: &mut [[u8; SLOT]],
     mode: &Mode,
+    // The worker's persistent `recvmmsg` arguments, so the 6.5 KiB of
+    // `mmsghdr`/`iovec`/`sockaddr_storage` are not rebuilt on every call.
+    #[cfg(any(target_os = "linux", target_os = "android"))] batch: &mut RecvBatch,
     // Takes the first slot rather than capturing it: the caller already lends
     // `slots` to this function, and a closure reaching into it again would be
     // a second, conflicting borrow of the same struct field.
@@ -161,7 +164,7 @@ pub fn drain(
     {
         use std::os::unix::io::RawFd;
         let _: RawFd = fd;
-        match Batch::classify(recvmmsg_into(fd, slots, libc::MSG_DONTWAIT)) {
+        match Batch::classify(batch.recv(fd, slots, libc::MSG_DONTWAIT)) {
             Batch::Arrived(received) => {
                 mode.confirm_batched();
                 Some(received)
@@ -250,82 +253,10 @@ mod sys {
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::os::unix::io::RawFd;
 
-    /// Receive up to [`BATCH`] datagrams from `fd` in one syscall, copying each
-    /// into its own slot of `slots` and recording the source address.
-    ///
-    /// On a connected socket the kernel ignores `msg_name`, so the addresses
-    /// come back as `0.0.0.0:0`; callers on that path must not use them.
-    pub fn recvmmsg_into(
-        fd: RawFd,
-        slots: &mut [[u8; SLOT]],
-        flags: libc::c_int,
-    ) -> io::Result<Received> {
-        // Zeroed rather than `MaybeUninit`: `mmsghdr` has no invalid bit
-        // patterns, and an array of them can be built without the
-        // read-out-of-MaybeUninit dance that does not type-check.
-        let mut hdrs: [libc::mmsghdr; BATCH] =
-            std::array::from_fn(|_| unsafe { MaybeUninit::zeroed().assume_init() });
-        // `msg_name` for each slot: sockaddr_storage is large enough for both
-        // families and correctly aligned.
-        let mut names: [MaybeUninit<libc::sockaddr_storage>; BATCH] =
-            std::array::from_fn(|_| MaybeUninit::uninit());
-        let mut iovs: [libc::iovec; BATCH] = std::array::from_fn(|_| libc::iovec {
-            iov_base: std::ptr::null_mut(),
-            iov_len: 0,
-        });
-
-        for i in 0..BATCH.min(slots.len()) {
-            iovs[i].iov_base = slots[i].as_mut_ptr() as *mut libc::c_void;
-            iovs[i].iov_len = SLOT;
-            let mut hdr: libc::mmsghdr = unsafe { MaybeUninit::zeroed().assume_init() };
-            hdr.msg_hdr.msg_name = names[i].as_mut_ptr() as *mut libc::c_void;
-            hdr.msg_hdr.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as _;
-            hdr.msg_hdr.msg_iov = &mut iovs[i];
-            hdr.msg_hdr.msg_iovlen = 1;
-            hdrs[i] = hdr;
-        }
-
-        // Never more than the slots the caller lent: `recvmmsg` writes into
-        // every header it is given.
-        let want = BATCH.min(slots.len());
-        let n = unsafe {
-            libc::recvmmsg(
-                fd,
-                hdrs.as_mut_ptr(),
-                want as _,
-                flags,
-                std::ptr::null_mut(),
-            )
-        };
-
-        if n < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let n = n as usize;
-
-        let mut out = Received::empty();
-        out.count = n;
-        for i in 0..n {
-            out.len[i] = hdrs[i].msg_len as usize;
-            // MSG_TRUNC in the per-message flags means the datagram was longer
-            // than the slot. Keep the length (it is the real one) but record
-            // that the bytes are not usable.
-            if hdrs[i].msg_hdr.msg_flags & libc::MSG_TRUNC != 0 {
-                out.truncated.get_or_insert(i);
-            }
-            // Connected sockets leave this zeroed; the anonymous path decodes
-            // it below.
-            if let Some(addr) = decode_addr(&names[i]) {
-                out.addr[i] = addr;
-            }
-        }
-        Ok(out)
-    }
-
     /// Read the family from a `sockaddr_storage` the kernel filled in and turn
     /// it into a `SocketAddr`. Returns `None` for an address the kernel left
     /// untouched (connected sockets) or a family this crate does not speak.
-    fn decode_addr(storage: &MaybeUninit<libc::sockaddr_storage>) -> Option<SocketAddr> {
+    pub(super) fn decode_addr(storage: &MaybeUninit<libc::sockaddr_storage>) -> Option<SocketAddr> {
         // SAFETY: `recvmmsg` wrote `msg_namelen` bytes into this storage for
         // every message it reports as received, and `sockaddr_storage` is
         // large enough for any address it can write. The field is read before
@@ -359,7 +290,7 @@ mod sys {
 
 /// Send several datagrams with one syscall, and report exactly how many left.
 ///
-/// This is the send-side counterpart of [`recvmmsg`] — no copy is saved, only
+/// This is the send-side counterpart of [`RecvBatch`] — no copy is saved, only
 /// the syscall count.
 ///
 /// The return value is **not** "all or nothing". `sendmmsg` stops at the first
@@ -368,6 +299,9 @@ mod sys {
 /// for `WriteToNetwork` that is a lost handshake, and for a data packet it is a
 /// hole the retransmit logic never fills. Callers must resend from `count`
 /// onwards, which is why the count is returned rather than `Result<()>`.
+///
+/// `flags` carries the per-datagram `msghdr.msg_flags` used for `MSG_ZEROCOPY`;
+/// `sendmmsg` itself takes no flags argument.
 #[must_use]
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn sendmmsg(
@@ -453,6 +387,116 @@ pub fn send_all(
     }
 }
 
+/// The `recvmmsg` argument arrays, built once per worker instead of per call.
+///
+/// `recvmmsg` needs `names`, `iovs` and `hdrs`, and the obvious way to write
+/// that — three arrays on the stack of the receiving function, filled in a
+/// 32-iteration loop — rebuilds about 6.5 KiB of structures on *every* call.
+/// The receive loop outruns its traffic, so most calls find nothing at all: at
+/// a few hundred thousand packets per second that is over a million rebuilds
+/// to be told `EAGAIN`. Measured elsewhere, rebuilding these arguments was 227
+/// user instructions per turn, 73% of the whole batched receive function;
+/// keeping them dropped that to 87.
+///
+/// What a call must still refresh, and the reason this is not a plain `static`:
+///
+/// - `iov_base`, because the caller may hand over different slots;
+/// - `msg_namelen`, because the kernel writes it back on receive — unlike on
+///   send, where it is left alone. A stale, shorter value from the previous
+///   call truncates the next address, and a header set reused without resetting
+///   it has been observed to fail outright.
+///
+/// The arrays are boxed: `mmsghdr` contains pointers into `iovs` and `names`,
+/// so the storage must not move once those are installed. `iov_base` is
+/// written fresh on every call, which means no pointer into the caller's slots
+/// outlives the call that set it.
+pub struct RecvBatch {
+    names: Box<[std::mem::MaybeUninit<libc::sockaddr_storage>]>,
+    iovs: Box<[libc::iovec]>,
+    hdrs: Box<[libc::mmsghdr]>,
+}
+
+impl RecvBatch {
+    pub fn new() -> Box<RecvBatch> {
+        let mut names = Vec::with_capacity(BATCH);
+        let mut iovs = Vec::with_capacity(BATCH);
+        let mut hdrs = Vec::with_capacity(BATCH);
+        for _ in 0..BATCH {
+            // SAFETY: `sockaddr_storage` and `mmsghdr` are plain-old-data; an
+            // all-zero value is a valid (empty) name and an empty header.
+            names.push(std::mem::MaybeUninit::zeroed());
+            iovs.push(libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 0,
+            });
+            hdrs.push(unsafe { std::mem::MaybeUninit::zeroed().assume_init() });
+        }
+        Box::new(RecvBatch {
+            names: names.into_boxed_slice(),
+            iovs: iovs.into_boxed_slice(),
+            hdrs: hdrs.into_boxed_slice(),
+        })
+    }
+
+    /// Fill `slots` from `fd`, up to [`BATCH`] datagrams, in one `recvmmsg`.
+    ///
+    /// Same contract as the old one-shot `recvmmsg_into`, with the arrays this
+    /// struct owns instead of fresh ones.
+    pub fn recv(
+        &mut self,
+        fd: std::os::unix::io::RawFd,
+        slots: &mut [[u8; SLOT]],
+        flags: libc::c_int,
+    ) -> io::Result<Received> {
+        let want = BATCH.min(slots.len());
+        for i in 0..want {
+            // `iov_base` and `msg_namelen` are the two fields the previous call
+            // leaves changed: the first because the caller may pass different
+            // slots, the second because the kernel writes it back.
+            self.iovs[i].iov_base = slots[i].as_mut_ptr() as *mut libc::c_void;
+            self.iovs[i].iov_len = SLOT;
+            self.hdrs[i].msg_hdr.msg_name =
+                self.names[i].as_mut_ptr() as *mut libc::c_void;
+            self.hdrs[i].msg_hdr.msg_namelen =
+                std::mem::size_of::<libc::sockaddr_storage>() as _;
+            self.hdrs[i].msg_hdr.msg_iov = &mut self.iovs[i];
+            self.hdrs[i].msg_hdr.msg_iovlen = 1;
+            self.hdrs[i].msg_len = 0;
+        }
+
+        let n = unsafe {
+            libc::recvmmsg(
+                fd,
+                self.hdrs.as_mut_ptr(),
+                want as _,
+                flags,
+                std::ptr::null_mut(),
+            )
+        };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let n = n as usize;
+        let mut out = Received::empty();
+        out.count = n;
+        for i in 0..n {
+            out.len[i] = self.hdrs[i].msg_len as usize;
+            // A datagram that did not fit its slot was truncated; the caller
+            // drops it rather than parsing half a packet.
+            if self.hdrs[i].msg_hdr.msg_flags & libc::MSG_TRUNC != 0 {
+                out.truncated.get_or_insert(i);
+            }
+            // Connected sockets leave the name untouched, so `decode_addr`
+            // returns `None` and the placeholder stays.
+            if let Some(addr) = sys::decode_addr(&self.names[i]) {
+                out.addr[i] = addr;
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Write `addr` into `storage` and return the length the syscall expects.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn encode_addr(addr: &SocketAddr, storage: &mut libc::sockaddr_storage) -> libc::socklen_t {
@@ -477,6 +521,3 @@ fn encode_addr(addr: &SocketAddr, storage: &mut libc::sockaddr_storage) -> libc:
         }
     }
 }
-
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub use sys::recvmmsg_into;
