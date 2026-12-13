@@ -95,6 +95,7 @@ public class BadConfigException extends Exception {
         SPECIAL_JUNK_I3("SpecialJunkI3"),
         SPECIAL_JUNK_I4("SpecialJunkI4"),
         SPECIAL_JUNK_I5("SpecialJunkI5"),
+        FAKE_SNI("FakeSni"),
         HEADER_PROTECTION_KEY("HeaderProtectionKey"),
         CONTENT_PADDING_ADDITION("ContentPaddingAddition"),
         REKEY_AFTER_TIME("RekeyAfterTime"),

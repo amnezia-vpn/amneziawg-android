@@ -962,4 +962,70 @@ allowed_ip=0.0.0.0/0
         // legal datagram.
         assert!(MAX_MTU + 32 + 512 <= 65535);
     }
+    // -- Fake-SNI: the `I1 = <quic sni=...>` path, end to end --
+
+    /// The config the app hands the engine when the Fake-SNI setting is filled
+    /// in, parsed by the same UAPI code the tunnel start uses, and turned into
+    /// the bytes that go on the wire.
+    #[test]
+    fn a_fake_sni_config_produces_a_quic_initial() {
+        use awgtun::amnezia::{Amnezia3Config, RandomSource};
+
+        // `Interface.java` lowers the setting to this line.
+        let config = Amnezia3Config::parse("i1=<quic sni=www.cloudflare.com>\n")
+            .expect("the engine accepts the quic tag on i1");
+
+        let chain = config
+            .init_packets
+            .i1
+            .as_ref()
+            .expect("i1 survived parsing");
+        assert_eq!(
+            chain.encoded_len_for_init(),
+            awgtun::fake_sni::QUIC_INITIAL_DATAGRAM_LEN
+        );
+
+        struct ZeroRng;
+        impl RandomSource for ZeroRng {
+            fn fill_bytes(&mut self, out: &mut [u8]) {
+                for (i, byte) in out.iter_mut().enumerate() {
+                    *byte = i as u8;
+                }
+            }
+        }
+        let packet = chain.generate_for_init(&mut ZeroRng);
+
+        assert_eq!(packet.len(), awgtun::fake_sni::QUIC_INITIAL_DATAGRAM_LEN);
+        // Long header, fixed bit, Initial, QUIC version 1.
+        assert_eq!(packet[0] & 0xf0, 0xc0);
+        assert_eq!(&packet[1..5], &1u32.to_be_bytes());
+    }
+
+    /// A pasted URL, the form the setting accepts, ends up as a bare name in
+    /// the tag and in the packet.
+    #[test]
+    fn the_fake_sni_setting_accepts_a_pasted_url() {
+        use awgtun::amnezia::Amnezia3Config;
+
+        let config = Amnezia3Config::parse("i1=<quic sni=https://www.cloudflare.com/path>\n")
+            .expect("a pasted URL is normalized, not rejected");
+        assert_eq!(
+            config.init_packets.i1.unwrap().to_string(),
+            "<quic sni=www.cloudflare.com>"
+        );
+    }
+
+    /// An I1 that is not a `<quic>` chain still works exactly as before: the
+    /// new tag must not have disturbed the existing ones.
+    #[test]
+    fn an_ordinary_i1_still_parses() {
+        use awgtun::amnezia::Amnezia3Config;
+
+        let config = Amnezia3Config::parse("i1=<b 0xc0ffee><r 20>\n")
+            .expect("the old syntax is untouched");
+        let i1 = config.init_packets.i1.unwrap();
+        assert_eq!(i1.encoded_len_for_init(), 3 + 20);
+        assert_eq!(i1.to_string(), "<b 0xc0ffee><r 20>");
+    }
+
 }

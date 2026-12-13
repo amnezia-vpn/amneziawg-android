@@ -277,4 +277,7 @@
     <string name="udp_over_tcp">Режим UDP-over-TCP</string>
     <string name="udp_over_tcp_summary">Туннель заворачивается в TCP-соединение с отключённым алгоритмом Нейгла.</string>
     <string name="udp_over_tcp_warning">Используйте с осторожностью.</string>
+    <string name="fake_sni">Fake SNI (QUIC Initial)</string>
+    <string name="fake_sni_hint">www.example.com</string>
+    <string name="fake_sni_helper">Доменное имя, без https://. Приложение шлёт поддельный QUIC Initial с этим именем перед каждым хендшейком.</string>
 </resources>

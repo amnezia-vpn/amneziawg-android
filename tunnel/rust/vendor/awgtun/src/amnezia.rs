@@ -775,6 +775,16 @@ pub enum CpsTag {
     DataSize {
         len: usize,
     },
+    /// A fake QUIC v1 Initial carrying this SNI (`<quic sni=NAME>`).
+    ///
+    /// AmneziaWG 2.0 extension from the `lxstVxnteezy/amneziawg-go` fork, and
+    /// the one the app's Fake-SNI setting lowers to. Unlike the other tags
+    /// this one does not have a fixed length: every generation is a fresh
+    /// packet, so it expands to a whole datagram and is only useful as the
+    /// sole tag of a chain.
+    QuicSni {
+        sni: crate::fake_sni::FakeSni,
+    },
 }
 
 impl CpsTag {
@@ -799,6 +809,7 @@ impl CpsTag {
                 }
             }
             CpsTag::DataSize { len } => *len,
+            CpsTag::QuicSni { .. } => crate::fake_sni::QUIC_INITIAL_DATAGRAM_LEN,
         }
     }
 
@@ -857,6 +868,12 @@ impl CpsTag {
                     bytes.len()
                 }
             }
+            CpsTag::QuicSni { sni } => {
+                let packet = crate::fake_sni::build_quic_initial(sni, rng);
+                debug_assert_eq!(packet.len(), crate::fake_sni::QUIC_INITIAL_DATAGRAM_LEN);
+                out[offset..offset + packet.len()].copy_from_slice(&packet);
+                packet.len()
+            }
             CpsTag::DataSize { len } => {
                 let size = data.len() as u64;
                 let be = size.to_be_bytes();
@@ -901,6 +918,16 @@ impl<'a> CpsParser<'a> {
         if tags.is_empty() {
             return Err(ConfigError::InvalidCps {
                 reason: "empty chain".to_owned(),
+            });
+        }
+
+        // `<quic>` already produces a complete datagram, and a chain is one
+        // datagram, so it cannot share the chain with anything else: the
+        // result would be an Initial with garbage glued to it.
+        if tags.len() > 1 && tags.iter().any(|t| matches!(t, CpsTag::QuicSni { .. })) {
+            return Err(ConfigError::InvalidCps {
+                reason: "<quic sni=...> produces a whole packet and must be the only tag in its chain"
+                    .to_owned(),
             });
         }
 
@@ -958,6 +985,7 @@ impl fmt::Display for CpsTag {
             CpsTag::Data => write!(f, "<d>"),
             CpsTag::DataString => write!(f, "<ds>"),
             CpsTag::DataSize { len } => write!(f, "<dz {}>", len),
+            CpsTag::QuicSni { sni } => write!(f, "<quic sni={}>", sni),
         }
     }
 }
@@ -977,6 +1005,14 @@ fn parse_cps_tag(tag: &str) -> Result<CpsTag, ConfigError> {
     let name = parts.next().ok_or_else(|| ConfigError::InvalidCps {
         reason: "empty tag".to_owned(),
     })?;
+
+    // `<quic>` takes its argument as a `key=value` pair rather than a bare
+    // number, so it parses its remainder itself.
+    if name == "quic" {
+        let remainder: Vec<&str> = parts.collect();
+        return parse_quic_tag(&remainder);
+    }
+
     let arg = parts.next();
     if parts.next().is_some() {
         return Err(ConfigError::InvalidCps {
@@ -1006,6 +1042,67 @@ fn parse_cps_tag(tag: &str) -> Result<CpsTag, ConfigError> {
             tag: name.to_owned(),
         }),
     }
+}
+
+/// `<quic sni=NAME>`: a fake QUIC Initial carrying `NAME`.
+///
+/// `NAME` may be a bare host name or a URL: a pasted `https://` prefix, a
+/// trailing slash and a path are stripped, because the setting the app exposes
+/// takes a domain and the tag is the wire form of it. Only `sni=` is accepted
+/// as a key.
+fn parse_quic_tag(parts: &[&str]) -> Result<CpsTag, ConfigError> {
+    let mut sni_arg: Option<&str> = None;
+    for part in parts {
+        let (key, value) = part.split_once('=').ok_or_else(|| ConfigError::InvalidCps {
+            reason: format!("<quic> expects `sni=NAME`, found `{}`", part),
+        })?;
+        if key != "sni" {
+            return Err(ConfigError::InvalidCps {
+                reason: format!("<quic> does not know the `{}` key", key),
+            });
+        }
+        sni_arg = Some(value);
+    }
+
+    let raw = sni_arg.ok_or_else(|| ConfigError::InvalidCps {
+        reason: "<quic> requires `sni=NAME`".to_owned(),
+    })?;
+    let host = normalize_fake_sni_input(raw);
+    let sni = crate::fake_sni::FakeSni::new(host).map_err(|err| ConfigError::InvalidCps {
+        reason: format!("<quic sni=...>: {}", err),
+    })?;
+
+    Ok(CpsTag::QuicSni { sni })
+}
+
+/// Turns what a person pastes into a bare host name.
+///
+/// `https://www.example.com/`, `http://www.example.com` and
+/// `www.example.com/path` all become `www.example.com`. The scheme is dropped
+/// rather than added: a TLS `server_name` is a host name and never carries
+/// one.
+pub fn normalize_fake_sni_input(input: &str) -> &str {
+    let mut rest = input.trim();
+    for scheme in ["https://", "http://"] {
+        if let Some(stripped) = rest.strip_prefix(scheme) {
+            rest = stripped;
+            break;
+        }
+    }
+    // Anything after the authority is a path, a query or a fragment.
+    rest = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    // Credentials are never part of the name and a trailing dot is dropped by
+    // `FakeSni::new`, but userinfo has to go before the port, if any.
+    if let Some(stripped) = rest.rsplit('@').next() {
+        rest = stripped;
+    }
+    // Drop a `:port`.
+    if let Some((host, port)) = rest.rsplit_once(':') {
+        if port.chars().all(|c| c.is_ascii_digit()) {
+            rest = host;
+        }
+    }
+    rest
 }
 
 fn parse_bytes_tag(arg: Option<&str>) -> Result<CpsTag, ConfigError> {
@@ -2214,6 +2311,98 @@ mod tests {
             .map(|c| c.encoded_len_for_init())
             .collect::<Vec<_>>();
         assert_eq!(lengths, vec![1, 3, 5]);
+    }
+
+    // -- Fake-SNI: the `<quic sni=...>` CPS tag --
+
+    #[test]
+    fn quic_tag_parses_and_round_trips() {
+        let chain = chain("<quic sni=www.cloudflare.com>");
+        assert_eq!(
+            chain.tags(),
+            &[CpsTag::QuicSni {
+                sni: crate::fake_sni::FakeSni::new("www.cloudflare.com").unwrap()
+            }]
+        );
+        // The Display form is what the app writes back into the config, so it
+        // has to parse again to the same tag.
+        assert_eq!(chain.to_string(), "<quic sni=www.cloudflare.com>");
+        assert_eq!(CpsChain::parse(&chain.to_string()).unwrap(), chain);
+    }
+
+    /// The setting accepts what people paste: a URL, a trailing slash, a port,
+    /// credentials, or a bare name, and all of them become one host name.
+    #[test]
+    fn quic_tag_normalizes_pasted_urls() {
+        for input in [
+            "<quic sni=www.cloudflare.com>",
+            "<quic sni=https://www.cloudflare.com>",
+            "<quic sni=https://www.cloudflare.com/>",
+            "<quic sni=https://www.cloudflare.com/some/path?q=1#frag>",
+            "<quic sni=http://www.cloudflare.com:8443>",
+            "<quic sni=https://user:pass@www.cloudflare.com>",
+            "<quic sni=www.cloudflare.com.>",
+        ] {
+            let chain = CpsChain::parse(input).unwrap_or_else(|e| panic!("{input}: {e}"));
+            assert_eq!(
+                chain.tags(),
+                &[CpsTag::QuicSni {
+                    sni: crate::fake_sni::FakeSni::new("www.cloudflare.com").unwrap()
+                }],
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn quic_tag_rejects_bad_names() {
+        for input in [
+            "<quic>",                                  // no argument
+            "<quic sni=cloudflare>",                   // not fully qualified
+            "<quic sni=1.2.3.4>",                      // an address, not a name
+            "<quic sn=www.cloudflare.com>",            // unknown key
+            "<quic sni=www.cloudflare.com extra>",     // stray argument
+            "<quic sni=www.exa mple.com>",             // space inside is lost by the splitter
+            "<quic sni=www.cloudflare.com><r 10>",     // not alone in its chain
+        ] {
+            assert!(
+                matches!(CpsChain::parse(input), Err(ConfigError::InvalidCps { .. })),
+                "{input} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn quic_tag_generates_a_full_quic_initial() {
+        let chain = chain("<quic sni=www.cloudflare.com>");
+        assert_eq!(
+            chain.encoded_len_for_init(),
+            crate::fake_sni::QUIC_INITIAL_DATAGRAM_LEN
+        );
+
+        let mut rng = DetRng::new(42);
+        let packet = chain.generate_for_init(&mut rng);
+        assert_eq!(packet.len(), crate::fake_sni::QUIC_INITIAL_DATAGRAM_LEN);
+        // Long header, fixed bit, Initial, version 1.
+        assert_eq!(packet[0] & 0xf0, 0xc0);
+        assert_eq!(&packet[1..5], &1u32.to_be_bytes());
+    }
+
+    #[test]
+    fn i1_accepts_the_quic_tag_end_to_end() {
+        // The wire form the UAPI parser sees when the app sets Fake-SNI: the
+        // whole `i1=` line, value normalized, exactly as `Interface.java`
+        // writes it after the setting has been filled in.
+        let config = Amnezia3Config::parse("i1=<quic sni=https://www.cloudflare.com/>\n")
+            .expect("the UAPI parser accepts the quic tag on i1");
+        assert!(matches!(
+            config.init_packets.i1.as_ref().map(|c| c.tags()),
+            Some([CpsTag::QuicSni { .. }])
+        ));
+        assert_eq!(
+            config.init_packets.i1.unwrap().to_string(),
+            "<quic sni=www.cloudflare.com>"
+        );
     }
 
     #[test]

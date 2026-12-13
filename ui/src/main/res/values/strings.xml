@@ -172,6 +172,9 @@
     <string name="underload_packet_magic_header">Underload packet magic header</string>
     <string name="transport_packet_magic_header">Transport packet magic header</string>
     <string name="special_junk_i1">Special junk I1</string>
+    <string name="fake_sni">Fake SNI (QUIC Initial)</string>
+    <string name="fake_sni_hint">www.example.com</string>
+    <string name="fake_sni_helper">A domain name, no https://. The app sends a fake QUIC Initial carrying this name before every handshake.</string>
     <string name="special_junk_i2">Special junk I2</string>
     <string name="special_junk_i3">Special junk I3</string>
     <string name="special_junk_i4">Special junk I4</string>

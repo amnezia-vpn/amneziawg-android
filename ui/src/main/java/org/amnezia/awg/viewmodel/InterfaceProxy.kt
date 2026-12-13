@@ -17,6 +17,7 @@ import org.amnezia.awg.config.Interface
 import org.amnezia.awg.crypto.Key
 import org.amnezia.awg.crypto.KeyFormatException
 import org.amnezia.awg.crypto.KeyPair
+import java.util.Optional
 
 class InterfaceProxy : BaseObservable, Parcelable {
     @get:Bindable
@@ -135,6 +136,21 @@ class InterfaceProxy : BaseObservable, Parcelable {
         set(value) {
             field = value
             notifyPropertyChanged(BR.specialJunkI1)
+        }
+
+    /**
+     * The host name to impersonate: a bare domain, entered without a scheme.
+     *
+     * It is not a config field of its own. [resolve] writes it into I1 as the
+     * `<quic sni=...>` tag and [init] reads it back out of that tag, so a
+     * config imported with the tag shows the name here and a name typed here
+     * produces the tag an official client would carry.
+     */
+    @get:Bindable
+    var fakeSni: String = ""
+        set(value) {
+            field = value
+            notifyPropertyChanged(BR.fakeSni)
         }
 
     @get:Bindable
@@ -282,6 +298,7 @@ class InterfaceProxy : BaseObservable, Parcelable {
         underloadPacketMagicHeader = parcel.readString() ?: ""
         transportPacketMagicHeader = parcel.readString() ?: ""
         specialJunkI1 = parcel.readString() ?: ""
+        fakeSni = parcel.readString() ?: ""
         specialJunkI2 = parcel.readString() ?: ""
         specialJunkI3 = parcel.readString() ?: ""
         specialJunkI4 = parcel.readString() ?: ""
@@ -319,7 +336,13 @@ class InterfaceProxy : BaseObservable, Parcelable {
         responsePacketMagicHeader = other.responsePacketMagicHeader.orElse("")
         underloadPacketMagicHeader = other.underloadPacketMagicHeader.orElse("")
         transportPacketMagicHeader = other.transportPacketMagicHeader.orElse("")
-        specialJunkI1 = other.specialJunkI1.orElse("")
+        // I1 holds the tag that carries the name; lift it so the field shows
+        // a name rather than the whole `<quic sni=...>` tag, and clear I1
+        // itself so the two fields cannot disagree: `resolve` rebuilds the
+        // tag from the name.
+        val rawI1 = other.specialJunkI1.orElse("")
+        fakeSni = parseFakeSniTag(rawI1).orElse("")
+        specialJunkI1 = if (fakeSni.isEmpty()) rawI1 else ""
         specialJunkI2 = other.specialJunkI2.orElse("")
         specialJunkI3 = other.specialJunkI3.orElse("")
         specialJunkI4 = other.specialJunkI4.orElse("")
@@ -370,7 +393,9 @@ class InterfaceProxy : BaseObservable, Parcelable {
         if (responsePacketMagicHeader.isNotEmpty()) builder.parseResponsePacketMagicHeader(responsePacketMagicHeader)
         if (underloadPacketMagicHeader.isNotEmpty()) builder.parseUnderloadPacketMagicHeader(underloadPacketMagicHeader)
         if (transportPacketMagicHeader.isNotEmpty()) builder.parseTransportPacketMagicHeader(transportPacketMagicHeader)
-        if (specialJunkI1.isNotEmpty()) builder.parseSpecialJunkI1(specialJunkI1)
+        // The setting wins over I1 below: the builder folds it into I1 itself.
+        if (fakeSni.isNotEmpty()) builder.parseFakeSni(fakeSni)
+        if (specialJunkI1.isNotEmpty() && fakeSni.isEmpty()) builder.parseSpecialJunkI1(specialJunkI1)
         if (specialJunkI2.isNotEmpty()) builder.parseSpecialJunkI2(specialJunkI2)
         if (specialJunkI3.isNotEmpty()) builder.parseSpecialJunkI3(specialJunkI3)
         if (specialJunkI4.isNotEmpty()) builder.parseSpecialJunkI4(specialJunkI4)
@@ -388,6 +413,18 @@ class InterfaceProxy : BaseObservable, Parcelable {
         builder.parseUdpOverTcp(if (udpOverTcp) "on" else "off")
         if (privateKey.isNotEmpty()) builder.parsePrivateKey(privateKey)
         return builder.build()
+    }
+
+    /**
+     * Extracts the name from an `I1 = <quic sni=NAME>` tag.
+     *
+     * An I1 holding anything else (a `<b 0x...>` blob, or a chain with other
+     * tags) yields empty, and the field stays blank: the raw I1 keeps working
+     * untouched, it just has no editable name.
+     */
+    private fun parseFakeSniTag(i1: String): Optional<String> {
+        val match = FAKE_SNI_TAG.matchEntire(i1.trim()) ?: return Optional.empty()
+        return Optional.of(match.groupValues[1])
     }
 
     /**
@@ -420,6 +457,7 @@ class InterfaceProxy : BaseObservable, Parcelable {
         dest.writeString(underloadPacketMagicHeader)
         dest.writeString(transportPacketMagicHeader)
         dest.writeString(specialJunkI1)
+        dest.writeString(fakeSni)
         dest.writeString(specialJunkI2)
         dest.writeString(specialJunkI3)
         dest.writeString(specialJunkI4)
@@ -451,5 +489,8 @@ class InterfaceProxy : BaseObservable, Parcelable {
     companion object {
         @JvmField
         val CREATOR: Parcelable.Creator<InterfaceProxy> = InterfaceProxyCreator()
+
+        /** `I1` written by the Fake-SNI setting; group 1 is the host name. */
+        private val FAKE_SNI_TAG = Regex("""<quic\s+sni=([^\s>]+)\s*>""")
     }
 }

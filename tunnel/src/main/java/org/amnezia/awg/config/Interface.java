@@ -62,6 +62,16 @@ public final class Interface {
     private final Optional<String> specialJunkI3;
     private final Optional<String> specialJunkI4;
     private final Optional<String> specialJunkI5;
+    /**
+     * A host name to impersonate: a bare domain that the engine turns into a
+     * fake QUIC Initial carrying that SNI before every handshake.
+     *
+     * Never serialized as its own attribute. It is an input to the {@code I1}
+     * value: {@code build()} lowers it to {@code I1 = <quic sni=NAME>}, which
+     * is the tag the engine understands and the one an imported config
+     * carries. Empty means "leave the junk packets alone".
+     */
+    private final Optional<String> fakeSni;
     private final Optional<Key> headerProtectionKey;
     private final Optional<String> contentPaddingAddition;
     private final Optional<String> rekeyAfterTime;
@@ -95,11 +105,17 @@ public final class Interface {
         responsePacketMagicHeader = builder.responsePacketMagicHeader;
         underloadPacketMagicHeader = builder.underloadPacketMagicHeader;
         transportPacketMagicHeader = builder.transportPacketMagicHeader;
-        specialJunkI1 = builder.specialJunkI1;
+        // The Fake-SNI setting is stored as the tag it lowers to, so an
+        // imported `I1 = <quic sni=...>` and a name typed into the editor
+        // produce one identical config.
+        specialJunkI1 = builder.fakeSni.isPresent()
+                ? Optional.of("<quic sni=" + builder.fakeSni.get() + ">")
+                : builder.specialJunkI1;
         specialJunkI2 = builder.specialJunkI2;
         specialJunkI3 = builder.specialJunkI3;
         specialJunkI4 = builder.specialJunkI4;
         specialJunkI5 = builder.specialJunkI5;
+        fakeSni = builder.fakeSni;
         headerProtectionKey = builder.headerProtectionKey;
         contentPaddingAddition = builder.contentPaddingAddition;
         rekeyAfterTime = builder.rekeyAfterTime;
@@ -197,6 +213,9 @@ public final class Interface {
                 case "i5":
                     builder.parseSpecialJunkI5(attribute.getValue());
                     break;
+                case "fakesni":
+                    builder.parseFakeSni(attribute.getValue());
+                    break;
                 case "headerprotectionkey":
                     builder.parseHeaderProtectionKey(attribute.getValue());
                     break;
@@ -267,6 +286,7 @@ public final class Interface {
                 && specialJunkI3.equals(other.specialJunkI3)
                 && specialJunkI4.equals(other.specialJunkI4)
                 && specialJunkI5.equals(other.specialJunkI5)
+                && fakeSni.equals(other.fakeSni)
                 && headerProtectionKey.equals(other.headerProtectionKey)
                 && contentPaddingAddition.equals(other.contentPaddingAddition)
                 && rekeyAfterTime.equals(other.rekeyAfterTime)
@@ -466,6 +486,19 @@ public final class Interface {
     }
 
     /**
+     * Returns the host name to impersonate, when one was set.
+     *
+     * This is the raw setting, not the generated packet: the engine builds a
+     * fresh QUIC Initial for it on every handshake. It is already folded into
+     * the I1 value this object serializes.
+     *
+     * @return the host name, or {@code Optional.empty()} if none is configured
+     */
+    public Optional<String> getFakeSni() {
+        return fakeSni;
+    }
+
+    /**
      * Returns the specialJunkI2 used for the AmneziaWG interface.
      *
      * @return the specialJunkI2, or {@code Optional.empty()} if none is configured
@@ -629,6 +662,7 @@ public final class Interface {
         hash = 31 * hash + specialJunkI3.hashCode();
         hash = 31 * hash + specialJunkI4.hashCode();
         hash = 31 * hash + specialJunkI5.hashCode();
+        hash = 31 * hash + fakeSni.hashCode();
         hash = 31 * hash + headerProtectionKey.hashCode();
         hash = 31 * hash + contentPaddingAddition.hashCode();
         hash = 31 * hash + rekeyAfterTime.hashCode();
@@ -820,6 +854,7 @@ public final class Interface {
         private Optional<String> specialJunkI4 = Optional.empty();
         // Defaults to not present.
         private Optional<String> specialJunkI5 = Optional.empty();
+        private Optional<String> fakeSni = Optional.empty();
         // Defaults to not present.
         private Optional<Key> headerProtectionKey = Optional.empty();
         // Defaults to not present.
@@ -1305,6 +1340,148 @@ public final class Interface {
                 this.specialJunkI5 = Optional.of(specialJunkI5.trim());
             }
             return this;
+        }
+
+        /**
+         * Sets the host name to impersonate, replacing I1 with the tag that
+         * carries it.
+         *
+         * A pasted URL is accepted: {@code https://www.example.com/path}
+         * becomes {@code www.example.com}. The scheme is dropped, not added —
+         * the setting names a TLS {@code server_name}, which is a bare host.
+         *
+         * @param fakeSni a host name, or an http(s) URL naming one
+         * @throws BadConfigException if the value cannot be a host name
+         */
+        public Builder setFakeSni(final String fakeSni) throws BadConfigException {
+            if (fakeSni == null || fakeSni.trim().isEmpty()) {
+                this.fakeSni = Optional.empty();
+                return this;
+            }
+            final String host = normalizeFakeSni(fakeSni);
+            validateFakeSni(host, fakeSni);
+            this.fakeSni = Optional.of(host);
+            // One I1 slot: the name and a hand-written I1 cannot both win.
+            // The setting is the more specific intent, so it takes the slot
+            // rather than silently losing to whatever I1 was parsed earlier.
+            this.specialJunkI1 = Optional.empty();
+            return this;
+        }
+
+        /**
+         * Parses the {@code FakeSni} config attribute.
+         *
+         * @param fakeSni a host name, or an http(s) URL naming one
+         * @throws BadConfigException if the value cannot be a host name
+         */
+        public Builder parseFakeSni(final String fakeSni) throws BadConfigException {
+            return setFakeSni(fakeSni);
+        }
+
+        /**
+         * Strips the part of a pasted URL that a TLS {@code server_name} never
+         * carries: scheme, credentials, port, path, query and fragment.
+         */
+        private static String normalizeFakeSni(final String input) {
+            String host = input.trim();
+            if (host.regionMatches(true, 0, "https://", 0, 8)) {
+                host = host.substring(8);
+            } else if (host.regionMatches(true, 0, "http://", 0, 7)) {
+                host = host.substring(7);
+            }
+            for (int i = 0; i < host.length(); i++) {
+                final char c = host.charAt(i);
+                if (c == '/' || c == '?' || c == '#') {
+                    host = host.substring(0, i);
+                    break;
+                }
+            }
+            final int at = host.lastIndexOf('@');
+            if (at >= 0) {
+                host = host.substring(at + 1);
+            }
+            final int colon = host.lastIndexOf(':');
+            if (colon > 0 && colon > host.lastIndexOf(']')) {
+                final String port = host.substring(colon + 1);
+                boolean digits = !port.isEmpty();
+                for (int i = 0; i < port.length(); i++) {
+                    digits &= Character.isDigit(port.charAt(i)) && port.charAt(i) < 128;
+                }
+                if (digits) {
+                    host = host.substring(0, colon);
+                }
+            }
+            return host;
+        }
+
+        /**
+         * Checks what the engine's own validation checks, so a bad name is
+         * reported next to the field instead of when the tunnel fails to come
+         * up. The engine repeats these checks on the UAPI value.
+         */
+        private static void validateFakeSni(final String host, final String original)
+                throws BadConfigException {
+            if (host.isEmpty()) {
+                throw new BadConfigException(Section.INTERFACE, Location.FAKE_SNI,
+                        Reason.INVALID_VALUE, "the name is empty");
+            }
+            if (host.length() > 253) {
+                throw new BadConfigException(Section.INTERFACE, Location.FAKE_SNI,
+                        Reason.INVALID_VALUE, "the name is longer than 253 bytes");
+            }
+            final String bare = host.endsWith(".") ? host.substring(0, host.length() - 1) : host;
+            if (isIpLiteral(bare)) {
+                throw new BadConfigException(Section.INTERFACE, Location.FAKE_SNI,
+                        Reason.INVALID_VALUE,
+                        "an IP address cannot be used as a server name");
+            }
+            if (bare.indexOf('.') < 0) {
+                throw new BadConfigException(Section.INTERFACE, Location.FAKE_SNI,
+                        Reason.INVALID_VALUE,
+                        "the name needs a dot, for example www.example.com");
+            }
+            for (final String label : bare.split("\\.", -1)) {
+                if (label.isEmpty() || label.length() > 63) {
+                    throw new BadConfigException(Section.INTERFACE, Location.FAKE_SNI,
+                            Reason.INVALID_VALUE, "an address label is empty or too long");
+                }
+                if (label.startsWith("-") || label.endsWith("-")) {
+                    throw new BadConfigException(Section.INTERFACE, Location.FAKE_SNI,
+                            Reason.INVALID_VALUE, "a label starts or ends with a hyphen");
+                }
+                for (int i = 0; i < label.length(); i++) {
+                    final char c = label.charAt(i);
+                    final boolean ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                            || (c >= '0' && c <= '9') || c == '-';
+                    if (!ok) {
+                        throw new BadConfigException(Section.INTERFACE, Location.FAKE_SNI,
+                                Reason.INVALID_VALUE,
+                                "only letters, digits and hyphens are allowed; use the xn-- form for other names");
+                    }
+                }
+            }
+        }
+
+        /** Dotted-quad IPv4, or anything with a colon (an IPv6 literal). */
+        private static boolean isIpLiteral(final String host) {
+            if (host.indexOf(':') >= 0) {
+                return true;
+            }
+            final String[] parts = host.split("\\.", -1);
+            if (parts.length != 4) {
+                return false;
+            }
+            for (final String part : parts) {
+                if (part.isEmpty() || part.length() > 3) {
+                    return false;
+                }
+                for (int i = 0; i < part.length(); i++) {
+                    if (!Character.isDigit(part.charAt(i))) {
+                        return false;
+                    }
+                }
+            }
+            return true;
         }
 
         public Builder setHeaderProtectionKey(final Key headerProtectionKey) {

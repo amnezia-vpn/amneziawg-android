@@ -163,16 +163,20 @@ jobs:
         run: |
           # Cheap signal before the multi-ABI Android build. The engine is the
           # vendored `awgtun` crate, so this has real dependencies; they come
-          # from the registry. Its own test suite is upstream's, so this only
-          # exercises our JNI crate - but that is where the configuration the
-          # app hands over is parsed, so it is the meaningful check.
+          # from the registry.
+          #
+          # Only our JNI crate is tested. `awgtun`'s own `cfg(test)` code does
+          # not compile (it uses `etherparse` in `noise/mod.rs`, which is not a
+          # dev-dependency of the vendored manifest), which is why upstream's
+          # suite has never run here. The engine additions this fork makes are
+          # therefore covered from `src/jni.rs`, which drives them through the
+          # same UAPI parser the app uses.
           #
           # The tests run one at a time: the engine installs signal handlers and
           # binds sockets, and they would otherwise race each other.
           set -u
           status=0
           {
-            # Our crate: the JNI surface, which is what the APK calls.
             cargo test --lib -- --test-threads=1
           } 2>&1 | tee cargo-test.log || status=$?
           if [ "${status}" -ne 0 ]; then

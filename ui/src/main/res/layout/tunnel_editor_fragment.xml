@@ -485,6 +485,30 @@
                         </com.google.android.material.textfield.TextInputLayout>
 
                         <com.google.android.material.textfield.TextInputLayout
+                            android:id="@+id/fake_sni_layout"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_margin="4dp"
+                            android:hint="@string/fake_sni"
+                            app:helperText="@string/fake_sni_helper"
+                            app:layout_constraintEnd_toEndOf="parent"
+                            app:layout_constraintStart_toStartOf="parent"
+                            app:layout_constraintTop_toBottomOf="@+id/transport_packet_magic_header_layout">
+
+                            <com.google.android.material.textfield.TextInputEditText
+                                android:id="@+id/fake_sni_text"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:hint="@string/fake_sni_hint"
+                                android:imeOptions="actionNext"
+                                android:inputType="textUri|textNoSuggestions"
+                                android:nextFocusUp="@id/transport_packet_magic_header_text"
+                                android:nextFocusDown="@id/special_junk_i1_text"
+                                android:nextFocusForward="@id/special_junk_i1_text"
+                                android:text="@={config.interface.fakeSni}" />
+                        </com.google.android.material.textfield.TextInputLayout>
+
+                        <com.google.android.material.textfield.TextInputLayout
                             android:id="@+id/special_junk_i1_layout"
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
@@ -492,7 +516,7 @@
                             android:hint="@string/special_junk_i1"
                             app:layout_constraintEnd_toEndOf="parent"
                             app:layout_constraintStart_toStartOf="parent"
-                            app:layout_constraintTop_toBottomOf="@+id/transport_packet_magic_header_layout">
+                            app:layout_constraintTop_toBottomOf="@+id/fake_sni_layout">
 
                             <com.google.android.material.textfield.TextInputEditText
                                 android:id="@+id/special_junk_i1_text"

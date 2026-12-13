@@ -12,6 +12,8 @@
 pub mod device;
 
 pub mod amnezia;
+// Android: the `I1 = <quic sni=...>` fake-SNI generator, not in upstream.
+pub mod fake_sni;
 pub mod noise;
 pub mod phobos;
 

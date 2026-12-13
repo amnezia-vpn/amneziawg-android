@@ -529,6 +529,34 @@
                         tools:text="1766607858" />
 
                     <TextView
+                        android:id="@+id/fake_sni_label"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:labelFor="@+id/fake_sni_text"
+                        android:text="@string/fake_sni"
+                        android:visibility="@{!config.interface.fakeSni.isPresent() ? android.view.View.GONE : android.view.View.VISIBLE}"
+                        app:layout_constraintStart_toStartOf="parent"
+                        app:layout_constraintTop_toBottomOf="@+id/transport_packet_magic_header_text" />
+
+                    <TextView
+                        android:id="@+id/fake_sni_text"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:contentDescription="@string/fake_sni"
+                        android:nextFocusUp="@id/transport_packet_magic_header_text"
+                        android:nextFocusDown="@id/special_junk_i1_text"
+                        android:nextFocusForward="@id/special_junk_i1_text"
+                        android:onClick="@{ClipboardUtils::copyTextView}"
+                        android:text="@{config.interface.fakeSni}"
+                        android:textAppearance="?attr/textAppearanceBodyLarge"
+                        android:visibility="@{!config.interface.fakeSni.isPresent() ? android.view.View.GONE : android.view.View.VISIBLE}"
+                        app:layout_constraintStart_toStartOf="parent"
+                        app:layout_constraintTop_toBottomOf="@+id/fake_sni_label"
+                        tools:text="www.cloudflare.com" />
+
+                    <TextView
                         android:id="@+id/special_junk_i1_label"
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
@@ -537,7 +565,7 @@
                         android:text="@string/special_junk_i1"
                         android:visibility="@{!config.interface.specialJunkI1.isPresent() ? android.view.View.GONE : android.view.View.VISIBLE}"
                         app:layout_constraintStart_toStartOf="parent"
-                        app:layout_constraintTop_toBottomOf="@+id/transport_packet_magic_header_text" />
+                        app:layout_constraintTop_toBottomOf="@+id/fake_sni_text" />
 
                     <TextView
                         android:id="@+id/special_junk_i1_text"
