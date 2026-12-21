@@ -213,7 +213,8 @@
     <string name="tunnel_create_error">Kan ikke opprette tunnel: %s</string>
     <string name="tunnel_create_success">Opprettet tunnelen «%s»</string>
     <string name="tunnel_error_already_exists">Tunnel «%s» finnes allerede</string>
-    <string name="tunnel_error_invalid_name">Ugyldig navn</string>
+    <string name="tunnel_error_invalid_name">Ugyldig navn (%1$s)</string>
+    <string name="tunnel_name_rules">1-15 tegn: bokstaver, tall og _ = + . -</string>
     <string name="tunnel_list_placeholder">Legg til en tunnel ved å bruke knappen under</string>
     <string name="tunnel_name">Tunnelnavn</string>
     <string name="tunnel_on_error">Kan ikke slå på tunnel (wgTurnOn returnerte %d)</string>

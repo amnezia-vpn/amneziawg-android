@@ -153,7 +153,8 @@
     <string name="tunnel_create_error">टनल बनाने में असमर्थ: %s</string>
     <string name="tunnel_create_success">सफलतापूर्वक बनाया गया टनल “%s”</string>
     <string name="tunnel_error_already_exists">टनल “%s” पहले से मौजूद है</string>
-    <string name="tunnel_error_invalid_name">गलत नाम</string>
+    <string name="tunnel_error_invalid_name">अमान्य नाम (%1$s)</string>
+    <string name="tunnel_name_rules">1-15 वर्ण: अक्षर, अंक और _ = + . -</string>
     <string name="tunnel_name">टनल का नाम</string>
     <string name="tunnel_on_error">टनल चालू करने में असमर्थ (wgTurnOn लौटा %d)</string>
     <string name="tunnel_rename_error">टनल का नाम बदलने में असमर्थ: %s</string>

@@ -168,7 +168,8 @@
     <string name="tunnel_create_error">Ikke i stand til at oprette tunnel: %s</string>
     <string name="tunnel_create_success">Tunnelen blev succesfuldt oprettet \"%s\"</string>
     <string name="tunnel_error_already_exists">Tunnel \"%s\" eksisterer allerede</string>
-    <string name="tunnel_error_invalid_name">Ugyldigt navn</string>
+    <string name="tunnel_error_invalid_name">Ugyldigt navn (%1$s)</string>
+    <string name="tunnel_name_rules">1-15 tegn: bogstaver, tal og _ = + . -</string>
     <string name="tunnel_list_placeholder">Tilføj en tunnel ved hjælp af knappen nedenfor</string>
     <string name="tunnel_name">Tunnel Navn</string>
     <string name="tunnel_dns_failure">Kunne ikke opslå DNS adresse: \"%s\"</string>

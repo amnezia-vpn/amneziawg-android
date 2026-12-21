@@ -209,7 +209,8 @@
     <string name="tunnel_create_error">ਟਨਲ ਬਣਾਉਣ ਲਈ ਅਸਮਰੱਥ: %s</string>
     <string name="tunnel_create_success">“%s” ਟਨਲ ਕਾਮਯਾਬੀ ਨਾਲ ਬਣਾਈ</string>
     <string name="tunnel_error_already_exists">ਟਨਲ “%s” ਪਹਿਲਾਂ ਹੀ ਮੌਜੂਦ ਹੈ</string>
-    <string name="tunnel_error_invalid_name">ਅਯੋਗ ਨਾਂ</string>
+    <string name="tunnel_error_invalid_name">ਅਵੈਧ ਨਾਂ (%1$s)</string>
+    <string name="tunnel_name_rules">1-15 ਅੱਖਰ: ਅੱਖਰ, ਅੰਕ ਅਤੇ _ = + . -</string>
     <string name="tunnel_name">ਟਨਲ ਦਾ ਨਾਂ</string>
     <string name="tunnel_on_error">ਟਨਲ ਚਾਲੂ ਕਰਨ ਲਈ ਅਸਮਰੱਥ (awgTurnOn ਨੇ %d ਵਾਪਸ ਕੀਤਾ)</string>
     <string name="tunnel_rename_error">ਟਨਲ ਨਾਂ-ਬਦਲਣ ਲਈ ਅਸਮਰੱਥ: %s</string>

@@ -199,7 +199,8 @@
     <string name="tunnel_create_error">Tunel %s tidak bisa dibuat</string>
     <string name="tunnel_create_success">Tunel “%s” Berhasil dibuat</string>
     <string name="tunnel_error_already_exists">Tunel “%s” sudah ada</string>
-    <string name="tunnel_error_invalid_name">Nama tidak valid</string>
+    <string name="tunnel_error_invalid_name">Nama tidak valid (%1$s)</string>
+    <string name="tunnel_name_rules">1-15 karakter: huruf, angka, dan _ = + . -</string>
     <string name="tunnel_name">Nama tunel</string>
     <string name="tunnel_on_error">Tidak dapat mengaktifkan tunel (wgTurnOn %d dikembalikan)</string>
     <string name="tunnel_dns_failure">Tidak bisa mencari nama host DNS \"%s\"</string>

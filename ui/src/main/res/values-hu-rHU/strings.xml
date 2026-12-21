@@ -32,4 +32,6 @@
     <string name="tunnel_name">Csatorna neve</string>
     <string name="type_name_kernel_module">Kernel modul</string>
     <string name="unknown_error">Ismeretlen hiba</string>
+    <string name="tunnel_error_invalid_name">Érvénytelen név (%1$s)</string>
+    <string name="tunnel_name_rules">1-15 karakter: betűk, számjegyek és _ = + . -</string>
 </resources>

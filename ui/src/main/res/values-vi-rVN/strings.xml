@@ -133,4 +133,6 @@
     <string name="log_saver_activity_label">Lưu nhật ký</string>
     <string name="parse_error_inet_address">Địa chỉ IP</string>
     <string name="peer">Đồng trang lứa</string>
+    <string name="tunnel_error_invalid_name">Tên không hợp lệ (%1$s)</string>
+    <string name="tunnel_name_rules">1-15 ký tự: chữ cái, chữ số và _ = + . -</string>
 </resources>

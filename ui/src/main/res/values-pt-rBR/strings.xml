@@ -188,7 +188,8 @@
     <string name="tunnel_create_error">Não foi possível criar o túnel: %s</string>
     <string name="tunnel_create_success">Túnel criado com sucesso “%s”</string>
     <string name="tunnel_error_already_exists">Túnel “%s” já existe</string>
-    <string name="tunnel_error_invalid_name">Nome inválido</string>
+    <string name="tunnel_error_invalid_name">Nome inválido (%1$s)</string>
+    <string name="tunnel_name_rules">1 a 15 caracteres: letras, dígitos e _ = + . -</string>
     <string name="tunnel_list_placeholder">Adicionar um túnel usando o botão abaixo</string>
     <string name="tunnel_name">Nome do túnel</string>
     <string name="tunnel_on_error">Não foi possível ativar o túnel (awgTurnOn retornou %d)</string>

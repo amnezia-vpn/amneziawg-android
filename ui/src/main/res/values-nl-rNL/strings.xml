@@ -209,7 +209,8 @@
     <string name="transfer_tibibytes">%.2f TiB</string>
     <string name="tun_create_error">Kan tun apparaat niet aanmaken</string>
     <string name="tunnel_error_already_exists">Tunnel \"%s\" bestaat al</string>
-    <string name="tunnel_error_invalid_name">Ongeldige naam</string>
+    <string name="tunnel_error_invalid_name">Ongeldige naam (%1$s)</string>
+    <string name="tunnel_name_rules">1-15 tekens: letters, cijfers en _ = + . -</string>
     <string name="tunnel_list_placeholder">Voeg een tunnel toe met de knop hieronder</string>
     <string name="tunnel_name">Tunnelnaam</string>
     <string name="tunnel_rename_error">Kan tunnel niet hernoemen: %s</string>
