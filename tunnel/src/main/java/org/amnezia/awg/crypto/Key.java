@@ -21,6 +21,7 @@ import java.util.Arrays;
 @SuppressWarnings("MagicNumber")
 @NonNullForAll
 public final class Key {
+    private static final byte[] ZERO_KEY = new byte[Format.BINARY.length];
     private final byte[] key;
 
     /**
@@ -222,6 +223,10 @@ public final class Key {
     public byte[] getBytes() {
         // Defensively copy to ensure immutability.
         return Arrays.copyOf(key, key.length);
+    }
+
+    public boolean isZero() {
+        return MessageDigest.isEqual(key, ZERO_KEY);
     }
 
     @Override

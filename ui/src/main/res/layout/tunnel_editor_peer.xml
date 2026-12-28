@@ -103,12 +103,63 @@
                     android:imeOptions="actionNext"
                     android:inputType="textNoSuggestions|textPassword"
                     android:nextFocusUp="@id/public_key_text"
-                    android:nextFocusDown="@id/persistent_keepalive_text"
-                    android:nextFocusForward="@id/persistent_keepalive_text"
+                    android:nextFocusDown="@id/relay_key_text"
+                    android:nextFocusForward="@id/relay_key_text"
                     android:onClick="@{fragment::onKeyClick}"
                     android:text="@={item.preSharedKey}"
                     app:filter="@{KeyInputFilter.newInstance()}"
                     app:onFocusChange="@{fragment::onKeyFocusChange}" />
+            </com.google.android.material.textfield.TextInputLayout>
+
+            <com.google.android.material.textfield.TextInputLayout
+                android:id="@+id/relay_key_label_layout"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_margin="4dp"
+                android:hint="@string/relay_key"
+                app:expandedHintEnabled="false"
+                app:layout_constraintEnd_toEndOf="parent"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintTop_toBottomOf="@id/pre_shared_key_label_layout">
+
+                <com.google.android.material.textfield.TextInputEditText
+                    android:id="@+id/relay_key_text"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:hint="@string/hint_relay_key"
+                    android:imeOptions="actionNext"
+                    android:inputType="textNoSuggestions|textPassword"
+                    android:nextFocusUp="@id/pre_shared_key_text"
+                    android:nextFocusDown="@id/relay_path_text"
+                    android:nextFocusForward="@id/relay_path_text"
+                    android:onClick="@{fragment::onKeyClick}"
+                    android:text="@={item.relayKey}"
+                    app:onFocusChange="@{fragment::onKeyFocusChange}" />
+            </com.google.android.material.textfield.TextInputLayout>
+
+            <com.google.android.material.textfield.TextInputLayout
+                android:id="@+id/relay_path_label_layout"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_margin="4dp"
+                android:hint="@string/relay_path"
+                app:expandedHintEnabled="false"
+                app:layout_constraintEnd_toEndOf="parent"
+                app:layout_constraintStart_toStartOf="parent"
+                app:layout_constraintTop_toBottomOf="@id/relay_key_label_layout">
+
+                <com.google.android.material.textfield.TextInputEditText
+                    android:id="@+id/relay_path_text"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:hint="@string/hint_relay_path"
+                    android:imeOptions="actionNext"
+                    android:inputType="textNoSuggestions|textVisiblePassword"
+                    android:nextFocusUp="@id/relay_key_text"
+                    android:nextFocusDown="@id/persistent_keepalive_text"
+                    android:nextFocusForward="@id/persistent_keepalive_text"
+                    android:text="@={item.relayPath}"
+                    android:textDirection="ltr" />
             </com.google.android.material.textfield.TextInputLayout>
 
             <com.google.android.material.textfield.TextInputLayout
@@ -120,7 +171,7 @@
                 app:expandedHintEnabled="false"
                 app:layout_constraintEnd_toEndOf="parent"
                 app:layout_constraintStart_toStartOf="parent"
-                app:layout_constraintTop_toBottomOf="@id/pre_shared_key_label_layout"
+                app:layout_constraintTop_toBottomOf="@id/relay_path_label_layout"
                 app:suffixText="@{@plurals/persistent_keepalive_seconds_suffix(BindingAdapters.tryParseInt(item.persistentKeepalive))}">
 
                 <com.google.android.material.textfield.TextInputEditText
@@ -130,7 +181,7 @@
                     android:hint="@string/hint_optional_discouraged"
                     android:imeOptions="actionNext"
                     android:inputType="number"
-                    android:nextFocusUp="@id/persistent_keepalive_text"
+                    android:nextFocusUp="@id/relay_path_text"
                     android:nextFocusDown="@id/endpoint_text"
                     android:nextFocusForward="@id/endpoint_text"
                     android:text="@={item.persistentKeepalive}" />

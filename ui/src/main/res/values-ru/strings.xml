@@ -91,6 +91,7 @@
     <string name="allowed_ips">Разрешенные IP</string>
     <string name="bad_config_context">%1$s из %2$s</string>
     <string name="bad_config_context_top_level">%s</string>
+    <string name="bad_config_duplicate_peer">У каждого пира должен быть уникальный публичный ключ.</string>
     <string name="bad_config_error">%1$s в %2$s</string>
     <string name="bad_config_explanation_pka">: Значение должно быть больше нуля, но меньше 65535</string>
     <string name="bad_config_explanation_positive_number">: Значение должно быть больше нуля</string>
@@ -204,6 +205,16 @@
     <string name="persistent_keepalive">Постоянное соединение</string>
     <string name="pre_shared_key">Общий ключ</string>
     <string name="pre_shared_key_enabled">включено</string>
+    <string name="relay">Ретрансляция</string>
+    <string name="relay_enabled">Включена</string>
+    <string name="relay_missing_key">Неактивна, пока не задан ключ ретрансляции</string>
+    <string name="relay_missing_path">Неактивна, пока не задан путь ретрансляции</string>
+    <string name="relay_key">Ключ ретрансляции</string>
+    <string name="relay_path">Путь ретрансляции</string>
+    <string name="hint_relay_key">Необязательно, 32 байта в Base64</string>
+    <string name="hint_relay_path">Необязательно, до 64 байт в HEX</string>
+    <string name="bad_config_explanation_relay_path">: Введите до 64 пар шестнадцатеричных цифр (0–9, a–f, A–F) без пробелов</string>
+    <string name="relay_kernel_unsupported">Модуль ядра не поддерживает ретрансляцию. Обновите модуль или отключите его в настройках, чтобы использовать Go.</string>
     <string name="private_key">Приватный ключ</string>
     <string name="public_key">Публичный ключ</string>
     <string name="qr_code_hint">Совет: генерировать с “qrencode -t ansiutf8 &lt; tunnel.conf”.</string>

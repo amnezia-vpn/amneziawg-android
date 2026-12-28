@@ -66,6 +66,7 @@
     <string name="app_name" translatable="false">AmneziaWG</string>
     <string name="bad_config_context">%1$s\'s %2$s</string>
     <string name="bad_config_context_top_level">%s</string>
+    <string name="bad_config_duplicate_peer">Each peer must have a unique public key.</string>
     <string name="bad_config_error">%1$s in %2$s</string>
     <string name="bad_config_explanation_pka">: Must be positive and no more than 65535</string>
     <string name="bad_config_explanation_positive_number">: Must be positive</string>
@@ -204,6 +205,16 @@
     <string name="persistent_keepalive">Persistent keepalive</string>
     <string name="pre_shared_key">Pre-shared key</string>
     <string name="pre_shared_key_enabled">enabled</string>
+    <string name="relay">Relay</string>
+    <string name="relay_enabled">Enabled</string>
+    <string name="relay_missing_key">Inactive until you add a relay key</string>
+    <string name="relay_missing_path">Inactive until you add a relay path</string>
+    <string name="relay_key">Relay key</string>
+    <string name="relay_path">Relay path</string>
+    <string name="hint_relay_key">Optional, 32 bytes in Base64</string>
+    <string name="hint_relay_path">Optional, up to 64 bytes in hex</string>
+    <string name="bad_config_explanation_relay_path">: Use up to 64 pairs of hexadecimal digits (0–9, a–f, A–F) without spaces</string>
+    <string name="relay_kernel_unsupported">This kernel module does not support relay paths. Update the module or disable the kernel backend in Settings to use Go.</string>
     <string name="private_key">Private key</string>
     <string name="public_key">Public key</string>
     <string name="qr_code_hint">Tip: generate with `qrencode -t ansiutf8 &lt; tunnel.conf`.</string>

@@ -79,6 +79,8 @@ public class BadConfigException extends Exception {
         PRE_SHARED_KEY("PresharedKey"),
         PRIVATE_KEY("PrivateKey"),
         PUBLIC_KEY("PublicKey"),
+        RELAY_KEY("RelayKey"),
+        RELAY_PATH("RelayPath"),
         JUNK_PACKET_COUNT("JunkPacketCount"),
         JUNK_PACKET_MIN_SIZE("JunkPacketMinSize"),
         JUNK_PACKET_MAX_SIZE("JunkPacketMaxSize"),
@@ -124,7 +126,8 @@ public class BadConfigException extends Exception {
         MISSING_SECTION,
         SYNTAX_ERROR,
         UNKNOWN_ATTRIBUTE,
-        UNKNOWN_SECTION
+        UNKNOWN_SECTION,
+        DUPLICATE_PEER
     }
 
     public enum Section {

@@ -20,8 +20,9 @@ import java.nio.charset.StandardCharsets
  * Configuration store that uses a `awg-quick`-style file for each configured tunnel.
  */
 class FileConfigStore(private val context: Context) : ConfigStore {
-    @Throws(IOException::class)
+    @Throws(BadConfigException::class, IOException::class)
     override fun create(name: String, config: Config): Config {
+        config.validatePeers()
         Log.d(TAG, "Creating configuration for tunnel $name")
         val file = fileFor(name)
         if (!file.createNewFile())
@@ -51,7 +52,7 @@ class FileConfigStore(private val context: Context) : ConfigStore {
 
     @Throws(BadConfigException::class, IOException::class)
     override fun load(name: String): Config {
-        FileInputStream(fileFor(name)).use { stream -> return Config.parse(stream) }
+        FileInputStream(fileFor(name)).use { stream -> return Config.parseStored(stream) }
     }
 
     @Throws(IOException::class)
@@ -66,8 +67,9 @@ class FileConfigStore(private val context: Context) : ConfigStore {
         }
     }
 
-    @Throws(IOException::class)
+    @Throws(BadConfigException::class, IOException::class)
     override fun save(name: String, config: Config): Config {
+        config.validatePeers()
         Log.d(TAG, "Saving configuration for tunnel $name")
         val file = fileFor(name)
         if (!file.isFile)
