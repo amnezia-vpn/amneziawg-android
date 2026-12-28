@@ -57,7 +57,7 @@ class ConfigProxy : Parcelable {
         return Config.Builder()
             .setInterface(`interface`.resolve())
             .addPeers(resolvedPeers)
-            .build()
+            .buildChecked()
     }
 
     override fun writeToParcel(dest: Parcel, flags: Int) {

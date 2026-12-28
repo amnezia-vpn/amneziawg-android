@@ -17,8 +17,10 @@ import java.io.InputStreamReader;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 
 import androidx.annotation.Nullable;
 
@@ -32,11 +34,13 @@ import androidx.annotation.Nullable;
 public final class Config {
     private final Interface interfaze;
     private final List<Peer> peers;
+    private final boolean hasDuplicatePeers;
 
     private Config(final Builder builder) {
         interfaze = Objects.requireNonNull(builder.interfaze, "An [Interface] section is required");
         // Defensively copy to ensure immutability even if the Builder is reused.
         peers = Collections.unmodifiableList(new ArrayList<>(builder.peers));
+        hasDuplicatePeers = peers.stream().map(Peer::getPublicKey).distinct().count() != peers.size();
     }
 
     /**
@@ -61,6 +65,23 @@ public final class Config {
      * @return a {@code Config} instance representing the supplied configuration
      */
     public static Config parse(final BufferedReader reader)
+            throws IOException, BadConfigException {
+        return parseSections(reader).buildChecked();
+    }
+
+    /**
+     * Older versions saved repeated peers. Collapse identical sections and keep conflicting
+     * sections available for editing and export until the user resolves them.
+     */
+    public static Config parseStored(final InputStream stream)
+            throws IOException, BadConfigException {
+        final Builder builder = parseSections(new BufferedReader(new InputStreamReader(stream)));
+        final Set<Peer> seen = new HashSet<>();
+        builder.peers.removeIf(peer -> !seen.add(peer));
+        return new Config(builder);
+    }
+
+    private static Builder parseSections(final BufferedReader reader)
             throws IOException, BadConfigException {
         final Builder builder = new Builder();
         final Collection<String> interfaceLines = new ArrayList<>();
@@ -108,8 +129,7 @@ public final class Config {
             throw new BadConfigException(Section.CONFIG, Location.TOP_LEVEL,
                     Reason.MISSING_SECTION, null);
         // Combine all [Interface] sections in the file.
-        builder.parseInterface(interfaceLines);
-        return builder.build();
+        return builder.parseInterface(interfaceLines);
     }
 
     @Override
@@ -136,6 +156,12 @@ public final class Config {
      */
     public List<Peer> getPeers() {
         return peers;
+    }
+
+    /** UAPI identifies peers by public key and can combine fields from duplicate sections. */
+    public void validatePeers() throws BadConfigException {
+        if (hasDuplicatePeers)
+            throw new BadConfigException(Section.PEER, Location.PUBLIC_KEY, Reason.DUPLICATE_PEER, null);
     }
 
     @Override
@@ -174,6 +200,8 @@ public final class Config {
      * @return the {@code Config} represented as a series of "key=value" lines
      */
     public String toAwgUserspaceString() {
+        if (hasDuplicatePeers)
+            throw new IllegalStateException("Peers must have unique public keys");
         final StringBuilder sb = new StringBuilder();
         sb.append(interfaze.toAwgUserspaceString());
         sb.append("replace_peers=true\n");
@@ -200,9 +228,20 @@ public final class Config {
         }
 
         public Config build() {
+            try {
+                return buildChecked();
+            } catch (final BadConfigException e) {
+                throw new IllegalArgumentException(e.getReason() == Reason.MISSING_SECTION
+                        ? "An [Interface] section is required" : "Peers must have unique public keys", e);
+            }
+        }
+
+        public Config buildChecked() throws BadConfigException {
             if (interfaze == null)
-                throw new IllegalArgumentException("An [Interface] section is required");
-            return new Config(this);
+                throw new BadConfigException(Section.CONFIG, Location.TOP_LEVEL, Reason.MISSING_SECTION, null);
+            final Config config = new Config(this);
+            config.validatePeers();
+            return config;
         }
 
         public Builder parseInterface(final Iterable<? extends CharSequence> lines)

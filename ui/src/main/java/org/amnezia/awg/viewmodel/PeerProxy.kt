@@ -62,6 +62,20 @@ class PeerProxy : BaseObservable, Parcelable {
         }
 
     @get:Bindable
+    var relayKey: String = ""
+        set(value) {
+            field = value
+            notifyPropertyChanged(BR.relayKey)
+        }
+
+    @get:Bindable
+    var relayPath: String = ""
+        set(value) {
+            field = value
+            notifyPropertyChanged(BR.relayPath)
+        }
+
+    @get:Bindable
     val isAbleToExcludePrivateIps: Boolean
         get() = allowedIpsState == AllowedIpsState.CONTAINS_IPV4_PUBLIC_NETWORKS || allowedIpsState == AllowedIpsState.CONTAINS_IPV4_WILDCARD
 
@@ -75,6 +89,8 @@ class PeerProxy : BaseObservable, Parcelable {
         persistentKeepalive = parcel.readString() ?: ""
         preSharedKey = parcel.readString() ?: ""
         publicKey = parcel.readString() ?: ""
+        relayKey = parcel.readString() ?: ""
+        relayPath = parcel.readString() ?: ""
     }
 
     constructor(other: Peer) {
@@ -83,6 +99,8 @@ class PeerProxy : BaseObservable, Parcelable {
         persistentKeepalive = other.persistentKeepalive.map { it.toString() }.orElse("")
         preSharedKey = other.preSharedKey.map { it.toBase64() }.orElse("")
         publicKey = other.publicKey.toBase64()
+        relayKey = other.relayKey.map { it.toBase64() }.orElse("")
+        relayPath = other.relayPath.orElse("")
     }
 
     constructor()
@@ -165,6 +183,8 @@ class PeerProxy : BaseObservable, Parcelable {
         if (persistentKeepalive.isNotEmpty()) builder.parsePersistentKeepalive(persistentKeepalive)
         if (preSharedKey.isNotEmpty()) builder.parsePreSharedKey(preSharedKey)
         if (publicKey.isNotEmpty()) builder.parsePublicKey(publicKey)
+        if (relayKey.isNotBlank()) builder.parseRelayKey(relayKey.trim())
+        if (relayPath.isNotBlank()) builder.parseRelayPath(relayPath.trim())
         return builder.build()
     }
 
@@ -206,6 +226,8 @@ class PeerProxy : BaseObservable, Parcelable {
         dest.writeString(persistentKeepalive)
         dest.writeString(preSharedKey)
         dest.writeString(publicKey)
+        dest.writeString(relayKey)
+        dest.writeString(relayPath)
     }
 
     private enum class AllowedIpsState {

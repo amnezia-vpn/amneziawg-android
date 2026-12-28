@@ -34,6 +34,7 @@ object ErrorMessages {
     private val BE_REASON_MAP = mapOf(
         BackendException.Reason.UNKNOWN_KERNEL_MODULE_NAME to R.string.module_version_error,
         BackendException.Reason.AWG_QUICK_CONFIG_ERROR_CODE to R.string.tunnel_config_error,
+        BackendException.Reason.RELAY_KERNEL_UNSUPPORTED to R.string.relay_kernel_unsupported,
         BackendException.Reason.TUNNEL_MISSING_CONFIG to R.string.no_config_error,
         BackendException.Reason.VPN_NOT_AUTHORIZED to R.string.vpn_not_authorized_error,
         BackendException.Reason.UNABLE_TO_START_VPN to R.string.vpn_start_error,
@@ -71,6 +72,8 @@ object ErrorMessages {
         val rootCause = rootCause(throwable)
         return when {
             rootCause is BadConfigException -> {
+                if (rootCause.reason == BadConfigException.Reason.DUPLICATE_PEER)
+                    return resources.getString(R.string.bad_config_duplicate_peer)
                 val reason = getBadConfigExceptionReason(resources, rootCause)
                 val context = if (rootCause.location == BadConfigException.Location.TOP_LEVEL) {
                     resources.getString(R.string.bad_config_context_top_level, rootCause.section.getName())
@@ -124,6 +127,8 @@ object ErrorMessages {
             return resources.getString(R.string.bad_config_explanation_positive_number)
         } else if (bce.location == BadConfigException.Location.PERSISTENT_KEEPALIVE) {
             return resources.getString(R.string.bad_config_explanation_pka)
+        } else if (bce.location == BadConfigException.Location.RELAY_PATH) {
+            return resources.getString(R.string.bad_config_explanation_relay_path)
         }
         return ""
     }

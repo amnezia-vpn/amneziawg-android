@@ -6,6 +6,7 @@
 package org.amnezia.awg.backend;
 
 import android.content.Context;
+import android.system.OsConstants;
 import android.util.Log;
 import android.util.Pair;
 
@@ -14,6 +15,7 @@ import org.amnezia.awg.backend.Tunnel.State;
 import org.amnezia.awg.util.RootShell;
 import org.amnezia.awg.util.ToolsInstaller;
 import org.amnezia.awg.config.Config;
+import org.amnezia.awg.config.Peer;
 import org.amnezia.awg.crypto.Key;
 import org.amnezia.awg.util.NonNullForAll;
 
@@ -227,6 +229,8 @@ public final class AwgQuickBackend implements Backend {
                 (state == State.DOWN && originalState == State.DOWN))
             return originalState;
         if (state == State.UP) {
+            if (config != null)
+                config.validatePeers();
             toolsInstaller.ensureToolsAvailable();
             if (!multipleTunnels && originalState == State.DOWN) {
                 final List<Pair<Tunnel, Config>> rewind = new LinkedList<>();
@@ -275,16 +279,25 @@ public final class AwgQuickBackend implements Backend {
         Objects.requireNonNull(config, "Trying to set state up with a null config");
 
         final File tempFile = new File(localTemporaryDir, tunnel.getName() + ".conf");
-        try (final FileOutputStream stream = new FileOutputStream(tempFile, false)) {
-            stream.write(config.toAwgQuickString().getBytes(StandardCharsets.UTF_8));
+        final int result;
+        try {
+            try (final FileOutputStream stream = new FileOutputStream(tempFile, false)) {
+                stream.write(config.toAwgQuickString().getBytes(StandardCharsets.UTF_8));
+            }
+            String command = String.format("awg-quick %s '%s'",
+                    state.toString().toLowerCase(Locale.ENGLISH), tempFile.getAbsolutePath());
+            if (state == State.UP) {
+                // awg-quick otherwise starts a separate Go process for some obfuscation settings.
+                command = "cat /sys/module/amneziawg/version && AWG_QUICK_FORCE_KERNEL=1 " + command;
+            }
+            result = rootShell.run(null, command);
+        } finally {
+            // noinspection ResultOfMethodCallIgnored
+            tempFile.delete();
         }
-        String command = String.format("awg-quick %s '%s'",
-                state.toString().toLowerCase(Locale.ENGLISH), tempFile.getAbsolutePath());
-        if (state == State.UP)
-            command = "cat /sys/module/amneziawg/version && " + command;
-        final int result = rootShell.run(null, command);
-        // noinspection ResultOfMethodCallIgnored
-        tempFile.delete();
+        if (state == State.UP && result == OsConstants.EOPNOTSUPP &&
+                config.getPeers().stream().anyMatch(Peer::hasRelaySettings))
+            throw new BackendException(Reason.RELAY_KERNEL_UNSUPPORTED);
         if (result != 0)
             throw new BackendException(Reason.AWG_QUICK_CONFIG_ERROR_CODE, result);
 

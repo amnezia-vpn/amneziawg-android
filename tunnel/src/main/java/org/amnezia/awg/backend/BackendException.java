@@ -51,6 +51,7 @@ public final class BackendException extends Exception {
     public enum Reason {
         UNKNOWN_KERNEL_MODULE_NAME,
         AWG_QUICK_CONFIG_ERROR_CODE,
+        RELAY_KERNEL_UNSUPPORTED,
         TUNNEL_MISSING_CONFIG,
         VPN_NOT_AUTHORIZED,
         UNABLE_TO_START_VPN,
